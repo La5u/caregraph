@@ -130,8 +130,8 @@ function tableShell(kind, params) {
 }
 async function tableRoute() {
   const match = /^#\/(agencies|addresses|changes)(?:\?|$)/.exec(location.hash);
-  if (location.hash && !match) { tableVersion++; return false; }
-  const version = ++tableVersion, kind = match?.[1] || "agencies";
+  if (!match) { tableVersion++; return false; }
+  const version = ++tableVersion, kind = match[1];
   document.body.dataset.section = kind;
   document.querySelectorAll("#topnav a").forEach(a => a.setAttribute("aria-current", a.hash === "#/" + kind ? "page" : "false"));
   network?.stopLayout(); current = null; G = null; panelVersion++;

@@ -1,7 +1,14 @@
 "use strict";
 const assert = require("node:assert/strict");
-const {shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
+const {defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
   datasetUrl, latestFile, latestRecord, separateDots, buildAdjacency, shortestPath, matchNames, compareTableValues, csvRows, edgeInRelease, timelineDateKey, ringPositions, nodeMarkdown} = require("./graph_logic.js");
+
+const groups = [{id: 1, n: 90}, {id: 12, n: 40}, {id: 2, n: 40}, {id: 3, n: 20}];
+assert.equal(defaultNetwork(groups), 2);
+assert.equal(defaultNetwork([...groups].reverse()), 2);
+assert.equal(defaultNetwork(groups, 20), 3);
+assert.equal(defaultNetwork([{id: 12, n: 90}, {id: 2, n: 90}, {id: 1, n: 50}]), 2);
+assert.equal(defaultNetwork([]), null);
 
 const files = [
   {ds: "Hospice All Owners", rel: "2026-01-21", api: "https://data.cms.gov/data-api/v1/dataset/owners-old/data", page: "https://data.cms.gov/owners"},

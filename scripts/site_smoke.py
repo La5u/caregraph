@@ -69,7 +69,7 @@ try:
             else: route.continue_()
         page.route("**/*", local_only)
         page.on("request", lambda request: requests.append(urlparse(request.url).path))
-        page.goto(base)
+        page.goto(base + "#/agencies")
         wait_table(page)
         assert page.locator("body").get_attribute("data-section") == "agencies"
         # The private build is marked on every view; the public page has no marker at all.
@@ -80,6 +80,14 @@ try:
         assert all(re.search(r"/[a-f0-9]{20}/", p) for p in requests if p.endswith(".json"))
         assert not any(re.search(r"/(index|agencies|search|path-names|path-edges)\.json$|/g/|/r/", p) for p in requests), requests
         payload_report(initial)
+        # Desktop landing draws a neutral default network and keeps its row in the sidebar.
+        page.goto(base)
+        page.wait_for_function("() => G && network && network.nodes.length > 0 && document.querySelector('#list .grp.sel')", timeout=30000)
+        assert page.locator("body").get_attribute("data-section") == "networks"
+        assert page.locator('#topnav a[href="#/networks"]').get_attribute("aria-current") == "page"
+        assert page.locator("#list").is_visible() and not page.locator("#side").evaluate("el => el.classList.contains('detail')")
+        assert page.evaluate("() => current === defaultNetwork(INDEX.groups) && !network.nodes.some(n => n.highlighted)")
+        assert page.evaluate("() => window.scrollY === 0")
         # Shareable filters, a complete CSV (not just the visible page), table back navigation.
         page.goto(base + "#/agencies?state=CA&q=care")
         wait_table(page)
@@ -159,14 +167,15 @@ try:
         page.goto("about:blank")
         page.route("**/search.json", lambda r: r.fulfill(status=503, body="unavailable"))
         page.goto(base + "#/networks")
-        page.wait_for_selector(".grp")
+        page.wait_for_function("() => G && network && network.nodes.length > 0 && document.querySelector('#list .grp.sel')")
         page.fill("#q", "care")
         page.wait_for_selector("#searchretry")
         page.unroute("**/search.json"); page.click("#searchretry")
         page.wait_for_function("() => searchData && !document.getElementById('list').textContent.includes('Loading search')")
         # Path names load on the first keystroke; the edges wait until Find.
         page.goto("about:blank"); requests.clear(); page.goto(base + "#/networks")
-        page.wait_for_selector(".grp"); page.locator("#connection summary").click()
+        page.wait_for_function("() => G && network && network.nodes.length > 0 && document.querySelector('#list .grp.sel')")
+        page.locator("#connection summary").click()
         page.fill("#pathfrom", "c")
         page.wait_for_function("() => !!pathsData")
         assert not any("path-edges.json" in path for path in requests)
@@ -174,6 +183,11 @@ try:
         page.wait_for_function("() => pathsData && !!pathsData.edges")
         print("hidden-node deep links, deferred records/search/path data and retry: OK")
         page.set_viewport_size({"width": 390, "height": 844})
+        page.goto(base); page.wait_for_selector(".grp")
+        assert page.locator("body").get_attribute("data-view") == "list"
+        assert page.locator("body").get_attribute("data-section") == "networks"
+        assert page.locator("#list").is_visible() and page.locator(".grp.sel").count() == 0
+        assert page.evaluate("() => current === null && G === null && !network")
         page.goto(base + "#/agencies"); wait_table(page)
         page.locator("[data-open-agency]").first.click()
         page.wait_for_function("() => G && network && network.nodes.some(n => n.highlighted)")
@@ -182,6 +196,7 @@ try:
         page.click("#tableback"); wait_table(page)
         assert page.locator("#tableview").is_visible()
         page.goto(base + "#/networks"); page.wait_for_selector(".grp")
+        assert page.evaluate("() => current === null && G === null && (!network || network.nodes.length === 0)")
         page.locator(".grp").first.focus(); page.keyboard.press("Enter")
         page.wait_for_function("() => G && document.body.dataset.view === 'map'")
         assert page.locator("#fit").is_visible()

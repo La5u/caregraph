@@ -13,6 +13,7 @@ class Element {
   get innerHTML() {return this.html||''}
   setAttribute(k,v) {this[k]=v}
   querySelectorAll() {return []}
+  querySelector(s) {return s==='.grp.sel' && this.innerHTML.includes('grp sel') ? {scrollIntoView: options=>{context.scrolled=options}} : null}
   insertAdjacentHTML() {}
   addEventListener() {}
   add() {}
@@ -58,10 +59,18 @@ vm.runInContext(read('case.js'),context);
 vm.runInContext(html.split('<script>')[1].split('</script>')[0],context);
 const delay=()=>new Promise(r=>setTimeout(r,20));
 (async()=>{
-  await delay(); assert.deepEqual(requests,['tables','agencies-first']);
+  await delay(); assert.deepEqual(requests,['index','g/1']);
+  assert.equal(context.location.hash,'#1');
+  assert.equal(context.document.body.dataset.section,'networks');
+  assert.equal(context.document.body.dataset.view,'list');
+  assert(vm.runInContext('G && network.nodes.length > 0 && !network.nodes.some(n => n.highlighted)',context));
+  assert(ids.get('list').innerHTML.includes('grp sel'));
+  assert.equal(context.scrolled.block,'nearest'); assert.equal(context.scrolled.container,'nearest');
+  context.location.hash='#/agencies'; await vm.runInContext('route()',context);
+  assert.deepEqual(requests.slice(2),['tables','agencies-first']);
   context.location.hash='#/agencies?state=CA&q=care'; await vm.runInContext('route()',context);
   assert.equal(vm.runInContext('tableFiltered.length',context),1);
-  assert(requests.includes('agencies')); assert(!requests.includes('index'));
+  assert(requests.includes('agencies'));
   context.location.hash='#1/I1%401'; const routing=vm.runInContext('route()',context); await delay();
   assert(ids.get('infobody').innerHTML.includes('Loading source records'));
   assert(vm.runInContext('!network.nodeById.get("I1@1").hidden',context));
@@ -88,5 +97,36 @@ const delay=()=>new Promise(r=>setTimeout(r,20));
   await ids.get('pathfind').onclick(); assert(requests.includes('path-edges'));
   context.location.hash='#/agencies'; await vm.runInContext('route()',context);
   assert.equal(context.document.body.dataset.section,'agencies');
+  // Phone landing keeps the list without fetching a graph; no groups also leaves an empty map.
+  ids.get('q').value='';
+  vm.runInContext('phone.matches=true',context);
+  let before=requests.length;
+  context.location.hash=''; await vm.runInContext('route()',context);
+  assert.equal(context.location.hash,'');
+  assert(vm.runInContext('current === null && G === null && network.nodes.length === 0',context));
+  assert.equal(context.document.body.dataset.view,'list');
+  assert.equal(requests.length,before);
+  vm.runInContext('phone.matches=false; globalThis.groups=INDEX.groups; INDEX.groups=[]',context);
+  await vm.runInContext('route()',context);
+  assert(vm.runInContext('current === null && G === null && network.nodes.length === 0',context));
+  vm.runInContext('INDEX.groups=groups; globalThis.originalLoadGroup=loadGroup; loadGroup=async()=>{throw new Error("offline")}',context);
+  // A failed default still renders the list and exposes the existing graph Retry.
+  await vm.runInContext('route()',context);
+  assert(ids.get('list').innerHTML.includes('data-id="1"'));
+  assert(ids.get('netmsg').innerHTML.includes('netretry'));
+  // The default row remains available even beyond the normal list limit.
+  vm.runInContext('loadGroup=originalLoadGroup; INDEX.groups=[...Array.from({length:301},(_,i)=>({...groups[0],id:i+2,n:41})),...groups]',context);
+  context.location.hash='#/networks'; await vm.runInContext('route()',context);
+  assert(ids.get('list').innerHTML.includes('class="grp sel" data-id="1"'));
+  vm.runInContext('INDEX.groups=groups',context);
+  // Even navigating back to the same id must invalidate an older default load.
+  vm.runInContext('loadGroup=()=>new Promise(resolve=>{globalThis.resolveGroup=resolve})',context);
+  context.location.hash='#/networks'; const pending=vm.runInContext('route()',context); await delay();
+  vm.runInContext('loadGroup=originalLoadGroup',context);
+  context.location.hash='#/agencies'; await vm.runInContext('route()',context);
+  context.location.hash='#1'; await vm.runInContext('route()',context);
+  const nodes=vm.runInContext('network.nodes',context);
+  vm.runInContext('resolveGroup(cache[1])',context); await pending;
+  assert.equal(vm.runInContext('network.nodes',context),nodes);
   console.log('test_loading: passed (default requests, full filters, hidden deep links, record retry, deferred search/paths, sections, back)');
 })().catch(e=>{console.error(e);process.exitCode=1});

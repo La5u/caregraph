@@ -1,4 +1,10 @@
 "use strict";
+// The largest networks are unreadable as a first view; this neutral rule uses no hand-picked network.
+function defaultNetwork(groups, cap = 40) {
+  const eligible = groups.filter(g => g.n <= cap);
+  return (eligible.length ? eligible : groups).reduce((best, g) =>
+    !best || g.n > best.n || (g.n === best.n && g.id < best.id) ? g : best, null)?.id ?? null;
+}
 // CMS row URLs; absent metadata in older exports simply produces no link.
 function apiUrl(file, filters) {
   if (!file?.api) return null;
@@ -205,6 +211,6 @@ function nodeMarkdown(d) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = {shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
+  module.exports = {defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
     datasetUrl, latestFile, latestRecord, separateDots, buildAdjacency, shortestPath, matchNames, compareTableValues, csvRows, edgeInRelease, timelineDateKey, ringPositions, nodeMarkdown};
 }

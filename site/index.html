@@ -137,7 +137,7 @@
   }
 </style>
 </head>
-<body data-view="list" data-section="agencies">
+<body data-view="list" data-section="networks">
 <nav id="topnav" aria-label="Views"><b>CareGraph</b><a href="#/agencies">Agencies</a><a href="#/addresses">Addresses</a><a href="#/changes">Changes</a><a href="#/networks">Networks</a><a href="about.html">About &amp; data</a></nav>
 <section id="tableview" aria-live="polite"></section>
 <nav id="tabs"><button id="tab-list">Networks</button><button id="tab-map">Map</button></nav>
@@ -558,8 +558,9 @@ function renderList() {
   const gs = INDEX.groups.filter(g => (!st || g.states.includes(st)) && (!rev || g.n_revoked) && (!q || (searchData[g.id] || "").includes(q)));
   const key = SORTKEY[$("sort").value], focused = document.activeElement?.closest?.(".grp")?.dataset.id;
   gs.sort((a, b) => key(b) - key(a));
-  $("list").innerHTML = gs.length ? gs.slice(0, LIMIT).map(rowHtml).join("") +
-    (gs.length > LIMIT ? `<div class="note" style="padding:6px 8px">Showing ${LIMIT} of ${gs.length}; narrow with search or state.</div>` : "")
+  const limit = Math.max(LIMIT, gs.findIndex(g => g.id === landingNetwork) + 1);
+  $("list").innerHTML = gs.length ? gs.slice(0, limit).map(rowHtml).join("") +
+    (gs.length > limit ? `<div class="note" style="padding:6px 8px">Showing ${limit} of ${gs.length}; narrow with search or state.</div>` : "")
     : '<div class="empty">No networks match. Try fewer letters or another state.</div>';
   if (focused) document.querySelector(`.grp[data-id="${focused}"]`)?.focus({preventScroll: true});
 }
@@ -672,23 +673,24 @@ function select(node = null, edge = null) {
   else if (edge) edgeInfo(edge);
   else showList();
 }
-async function show(gid, push = false) {
+async function show(gid, push = false, version = routeVersion) {
   await loadIndex();
+  if (version !== routeVersion) return;
   panelVersion++;
   current = gid;
   document.body.dataset.section = "networks";
   setHash(gid, null, push);
   const title = String(gid).startsWith("solo-") ? "agency" : "network #" + gid;
-  const wait = cache[gid] ? 0 : setTimeout(() => current === gid && netMsg(`Loading ${title}…`), 150);
+  const wait = cache[gid] ? 0 : setTimeout(() => version === routeVersion && current === gid && netMsg(`Loading ${title}…`), 150);
   let d;
   try { d = await loadGroup(gid); }
   catch (e) {
     clearTimeout(wait);
-    if (current === gid) { netMsg(`Could not load ${title}. <button id="netretry">Retry</button>`); $("netretry").onclick = () => show(gid).catch(() => {}); }
+    if (version === routeVersion && current === gid) { netMsg(`Could not load ${title}. <button id="netretry">Retry</button>`); $("netretry").onclick = () => show(gid).catch(() => {}); }
     throw e;
   }
   clearTimeout(wait);
-  if (current !== gid) return;
+  if (version !== routeVersion || current !== gid) return;
   netMsg("");
   G = d;
   if (!G.maxPaid) G.maxPaid = G.nodes.reduce((max, n) => Math.max(max, n.paid || 0), 1);
@@ -866,20 +868,29 @@ function openNode(id) {
   if (n.hidden) { revealed.add(n.id); filterGraph(); }
   select(n); network.focus(n.id, 1.2, false);
 }
-let routeVersion = 0;
+let routeVersion = 0, landingNetwork = null;
 async function route() {
   const version = ++routeVersion;
+  landingNetwork = null;
   if (await tableRoute()) return;
+  if (version !== routeVersion) return;
   document.body.dataset.section = "networks";
   document.querySelectorAll("#topnav a").forEach(a => a.setAttribute("aria-current", a.hash === "#/networks" ? "page" : "false"));
   setView("map");
   try { await loadIndex(); } catch { netMsg('Could not load networks. <button onclick="route()">Retry</button>'); return; }
   if (version !== routeVersion) return;
   const {id, node} = parseHash();
-  if (location.hash === "#/networks") {
+  if (!location.hash || location.hash === "#/networks") {
     current = null; G = null; network?.stopLayout(); network?.setGraph([], []);
     showList(); renderList(); setView("list");
     (window.requestIdleCallback || (fn => setTimeout(fn, 100)))(searchNow);
+    const id = phone.matches ? null : defaultNetwork(INDEX.groups);
+    if (id != null) {
+      landingNetwork = id;
+      try { await show(id, false, version); } catch { return; }
+      if (version !== routeVersion || current !== id) return;
+      $("list").querySelector(".grp.sel")?.scrollIntoView({block: "nearest", container: "nearest"});
+    }
     return;
   }
   if (!String(id).startsWith("solo-") && !INDEX.groups.some(g => g.id === id)) return;
