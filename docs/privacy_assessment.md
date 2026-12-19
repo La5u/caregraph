@@ -50,8 +50,7 @@ engines, so a person's name does not lead to the site.
   publishes these roles for public scrutiny.
 - *Impact:* the main risk is reputational, through association with an agency that has indicators or a revocation.
   Mitigations: indicators are on agencies only; each indicator is stated as a measurable fact with its national cut;
-  the indicator panels, the About page and every export say a link, metric or indicator is not evidence of wrongdoing and that revocations can be
-  appealed; there is no combined score and no ranking of people.
+  the indicator panels, About page and exports include the [interpretation limits](../README.md#privacy-and-interpretation) and explain revocation appeals; there is no combined score and no ranking of people.
 - *Safeguards and rights:* contact address, removal and objection on request (the suppression list keeps entries out of
   later updates), answers within one month, CNIL complaint route, open-source code and method.
 
