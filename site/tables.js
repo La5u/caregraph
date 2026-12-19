@@ -3,7 +3,7 @@
 let tableBack = null, tableMeta, tableFirst, tablePage = 0, tableFiltered = [], tableRows = {}, tablePromises = {};
 let tableKind = "agencies", tableVersion = 0, tableTimer;
 const TABLE_SIZE = 100;
-const IND_SENTENCE = "A prompt to look closer, not a finding. These were tested against later CMS revocations; most agencies with an indicator have done nothing wrong.";
+const IND_SENTENCE = "CareGraph tested these indicators against later CMS revocations. An indicator alone cannot establish wrongdoing. Most agencies with an indicator have done nothing wrong.";
 const TABLE_CAVEAT = 'Public CMS records, as of Oct 2026. A link is not evidence of wrongdoing. Past means missing from the latest enrollment file; it does not establish closure. A CMS revocation can be appealed and later reversed; it is not a criminal finding or a finding against a listed person.';
 // Metrics and indicators are one lazy file keyed by CCN (not part of the first page); labels come from tables.json.
 let metricsPromise, METRICS_DATA;
@@ -233,7 +233,7 @@ async function exportTable() {
     if (kind === "agencies") {
       await loadMetrics();
       const meta = tableMeta.metrics || {};
-      columns.push(["Indicators (a prompt to look closer, not a finding)", n => agencyInd(n).map(indLabel).join("; ")],
+      columns.push(["Indicators for review (no finding of wrongdoing)", n => agencyInd(n).map(indLabel).join("; ")],
         ["Indicators not assessed", n => n.kind === "hospice" ? (METRICS_DATA[n.ccn]?.ind_na || []).map(indLabel).join("; ") : ""]);
       for (const [k, m] of Object.entries(meta)) columns.push([m.label, n => METRICS_DATA[n.ccn]?.m?.[k]?.[0]], [m.label + " (national percentile)", n => METRICS_DATA[n.ccn]?.m?.[k]?.[1]]);
     }

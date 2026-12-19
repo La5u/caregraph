@@ -1,13 +1,14 @@
 # CareGraph
 
-Who owns America's hospices? CareGraph maps the ownership networks of Medicare-enrolled hospices and home health
-agencies from public CMS data: who owns or runs each agency, which agencies share owners or buildings, and how that
-changed across CMS's quarterly releases. Live site: https://caregraph.lasu.dev (preview).
+CareGraph maps ownership of Medicare-enrolled hospices and home health agencies. It uses quarterly CMS
+records to show who runs each agency, which agencies share owners or buildings and how those links change.
+
+Preview site: https://caregraph.lasu.dev
 
 This repository holds the code that builds the site and the methodology behind its indicators. It contains no data:
 everything is downloaded from data.cms.gov and oig.hhs.gov.
 
-## What it shows, and what it does not
+## Privacy and interpretation
 - **People are pseudonymized.** Each person in the CMS owner files gets a code (`Person XXXXXXXXXXXXXXXX`), an
   HMAC-SHA256 of their CMS associate ID under a secret key that is not in this repository. The same person keeps the
   same code across agencies, so shared owners stay visible without names. Companies whose names reveal a person
