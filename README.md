@@ -1,24 +1,17 @@
 # CareGraph
 
-CareGraph maps ownership of Medicare-enrolled hospices and home health agencies. It uses quarterly CMS
-records to show who runs each agency, which agencies share owners or buildings and how those links change.
+CareGraph uses quarterly CMS records to track who runs Medicare-enrolled hospices and home health agencies, which share owners or buildings and how those links change.
 
-Preview site: https://caregraph.lasu.dev
+https://caregraph.lasu.dev
 
-This repository holds the code that builds the site and the methodology behind its indicators. It contains no data:
-everything is downloaded from data.cms.gov and oig.hhs.gov.
+The repository includes code and methods. To build the site, download
+the data from data.cms.gov and oig.hhs.gov.
 
 ## Privacy and interpretation
-- **People are pseudonymized.** Each person in the CMS owner files gets a code (`Person XXXXXXXXXXXXXXXX`), an
-  HMAC-SHA256 of their CMS associate ID under a secret key that is not in this repository. The same person keeps the
-  same code across agencies, so shared owners stay visible without names. Companies whose names reveal a person
-  (trusts, estates) get `Entity` codes. See `scripts/site_tables.py`.
-- **No criminal-ground text.** Revocation reasons that refer to felonies or exclusions are replaced with
-  "Other grounds; see the CMS record".
-- **Indicators apply to agencies, never to people**, and only those that held up in a backtest against later CMS
-  revocations are used. There is no combined score. A link, metric or indicator is not evidence of wrongdoing.
-- `scripts/site_sanity.py` checks every published file for any owner's name, CMS ID or criminal-ground text before
-  publication.
+- Owners keep the same `Person XXXXXXXXXXXXXXXX` code across agencies. `scripts/site_tables.py` computes it from the CMS associate ID using HMAC-SHA256 with a secret key stored separately. Entities that reveal names, including trusts and estates get `Entity` codes.
+- Revocation reasons involving felonies or exclusions read "Other grounds; see the CMS record".
+- Only agency indicators that passed backtesting against later CMS revocations appear. There’s no combined score. Links and indicators cannot establish wrongdoing.
+- Before publication, `scripts/site_sanity.py` checks every file for owner names, CMS IDs and criminal grounds.
 
 ## Methodology
 - **Networks** (`scripts/build_graph.py`): agencies are linked through owners and managing employees (by CMS associate
