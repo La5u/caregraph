@@ -35,7 +35,15 @@ function pauseCaseWrites() {
   storageWarning();
   return false;
 }
+function clearImportPreview(message) {
+  const box = $("case-preview");
+  if (!box?.childElementCount) return;
+  box.replaceChildren();
+  box.onclick = null;
+  $("casestatus").textContent = message;
+}
 function caseSave() {
+  clearImportPreview("Case changed. Preview your import again.");
   // A background tab may wake up and write before receiving the storage event.
   if (caseConflict || getPreference(CASE_KEY) !== caseCheckpoint) return pauseCaseWrites();
   const raw = JSON.stringify(privateData());
@@ -60,16 +68,19 @@ function syncCase() {
   const active = document.activeElement, field = active?.dataset.note;
   const id = active?.closest("[data-case-item]")?.dataset.caseItem;
   if (field && active.value !== (incoming.notes[id]?.[field] || "")) return pauseCaseWrites();
-  if ($("case-preview")?.childElementCount) {
-    $("case-preview").replaceChildren();
-    $("casestatus").textContent = "Case changed in another tab. Preview your import again.";
-  }
+  clearImportPreview("Case changed in another tab. Preview your import again.");
   caseCheckpoint = raw;
-  caseItems = incoming.case;
-  caseNotes = Object.assign(Object.create(null),incoming.notes);
-  caseDates = incoming.dates;
-  caseBookmarks = incoming.evidence;
-  reviews = incoming.reviews;
+  loadCase(incoming);
+  refreshCaseReviews();
+}
+function loadCase(data) {
+  caseItems = data.case;
+  caseNotes = Object.assign(Object.create(null),data.notes);
+  caseDates = data.dates;
+  caseBookmarks = data.evidence;
+  reviews = data.reviews;
+}
+function refreshCaseReviews() {
   caseRefresh();
   const check = $("filing-reviewed");
   if (check) check.checked = isReviewed(check.dataset);
@@ -132,10 +143,20 @@ function setReview(n,date,checked,key = "",revision = n.revision) {
     if (caseHas(n.id) || caseNotes[n.id]?.last?.filing) applyFilingReview(n.id);
   } else {
     const note = caseNotes[n.id] ||= {};
-    if (checked) { note.mark = "reviewed"; note.last = review; }
-    else { note.mark = ""; delete note.last; }
+    if (checked) {
+      if (!note.last) note.mark ||= "reviewed";
+      note.last = review;
+    } else {
+      if (note.mark === "reviewed") note.mark = "";
+      delete note.last;
+    }
   }
   caseSave();
+}
+function reviewCaseItem(item) {
+  const {caseItem:id,revision} = item.dataset;
+  setReview({id,revision},caseDates[id] || tableMeta?.latest || LATEST,true);
+  caseDraw();
 }
 function changedSince(n) {
   const last = caseNotes[n.id]?.last;
@@ -187,7 +208,8 @@ async function caseDraw() {
   const editor = document.activeElement;
   const editing = box.contains(editor) && editor.matches("[data-note]");
   const expanded = new Set([...box.querySelectorAll(".private-fields[open]")].map(el=>el.closest("[data-case-item]").dataset.caseItem));
-  const activeId = editing && editor.closest("[data-case-item]").dataset.caseItem;
+  const control = box.contains(editor) && editor.matches("[data-case-mark],[data-case-recheck]");
+  const activeId = (editing || control) && editor.closest("[data-case-item]").dataset.caseItem;
   const changed = rows.filter(changedSince);
   const onlyChanged = $("changed-only").checked;
   const visible = onlyChanged ? changed : rows;
@@ -204,7 +226,8 @@ async function caseDraw() {
         <a class="item-title" data-case-open href="${esc(agencyHash(n,date))}">${esc(titleOf(n))}</a>
         <small>${esc([n.id,n.state,n.ccn && "CCN " + n.ccn,date || "All releases"].filter(Boolean).join(" · "))}</small>
         ${n.missing ? '<p role="alert">Enrollment unavailable in this build or download failed. <button data-case-retry>Retry</button></p>' : ""}
-        <div class="actions"><select data-case-mark aria-label="Review mark for ${esc(n.id)}">${Object.entries(MARKS).map(([k,v])=>`<option value="${k}"${note.mark === k ? " selected" : ""}>${v}</option>`).join("")}</select>
+        <div class="actions"><select data-case-mark aria-label="Review mark for ${esc(n.id)}">${Object.entries(MARKS).map(([k,v])=>`<option value="${k}"${note.mark === k ? " selected" : ""}${n.missing && k === "reviewed" ? " disabled" : ""}>${v}</option>`).join("")}</select>
+        ${(note.last || note.mark === "reviewed") && !n.missing ? `<button data-case-recheck aria-label="Mark rechecked for ${esc(n.id)}">Mark rechecked</button>` : ""}
         <button data-case-toggle="${esc(n.id)}">Remove</button>
         ${n.missing ? "" : `<a data-case-open href="${esc(compareHash(n.id))}">Compare</a>`}</div>
         ${note.last ? `<small>${note.last.filing ? "Reviewed comparison ending" : "Reviewed through"} ${esc(note.last.date)} on ${esc(note.last.at)}${changedSince(n) ? " · evidence changed" : ""}</small>` : ""}
@@ -213,13 +236,19 @@ async function caseDraw() {
     (onlyChanged && !visible.length ? "<p>No reviewed enrollments have changed.</p>" : "") +
     (!onlyChanged && archived.length ? `<details><summary>Notes kept after removal (${archived.length})</summary>${archived.map(id =>
       `<article class="caseitem" data-case-item="${esc(id)}">${esc(id)}${noteFields(id)}</article>`).join("")}</details>` : "");
+  if (control && !ids.has(activeId)) $("changed-only").focus();
   for (const article of box.querySelectorAll("[data-case-item]")) {
     const id = article.dataset.caseItem;
     if (expanded.has(id)) article.querySelector(".private-fields").open = true;
     if (id !== activeId) continue;
-    const target = article.querySelector(`[data-note="${editor.dataset.note}"]`);
-    target.focus({preventScroll:true});
-    target.setSelectionRange(editor.selectionStart,editor.selectionEnd);
+    if (editing) {
+      const target = article.querySelector(`[data-note="${editor.dataset.note}"]`);
+      target.focus({preventScroll:true});
+      target.setSelectionRange(editor.selectionStart,editor.selectionEnd);
+    } else if (ids.has(id)) {
+      const recheck = editor.matches("[data-case-recheck]") && article.querySelector("[data-case-recheck]");
+      (recheck || article.querySelector("[data-case-mark]")).focus({preventScroll:true});
+    }
   }
 }
 const caseDisclaimer = () => "CMS listings, payments and indicators are leads. Verify the records before drawing conclusions. " +
@@ -307,7 +336,10 @@ function publicData() {
     evidence:caseBookmarks.map(({type,title,href,ids,citations,build,saved})=>({type,title,href,ids,citations,build,saved}))};
 }
 function parseBackup(text) {
-  const d = JSON.parse(text), validId = id => typeof id === "string" && /^[A-Z0-9-]+$/i.test(id);
+  return normalizeBackup(JSON.parse(text));
+}
+function normalizeBackup(d) {
+  const validId = id => typeof id === "string" && /^[A-Z0-9-]+$/i.test(id);
   const check = valid => { if (!valid) throw new Error("Unrecognized backup"); };
   const dateOK = value => !value || /^\d{4}-\d\d-\d\d$/.test(value);
   check(Array.isArray(d?.case) && d.case.every(validId));
@@ -329,7 +361,7 @@ function parseBackup(text) {
   };
   for (const [id,v] of Object.entries(d.notes || {})) {
     check((validId(id) || id.startsWith("evidence/")) && v && typeof v === "object");
-    const note = notes[id] = {mark:Object.hasOwn(MARKS,v.mark) ? v.mark : ""};
+    const note = notes[id] = {mark:Object.hasOwn(MARKS,v.mark) ? String(v.mark) : ""};
     for (const [k] of fields) note[k] = String(v[k] || "");
     if (v.last) note.last = cleanReview(v.last);
   }
@@ -339,35 +371,66 @@ function parseBackup(text) {
   }
   return {case:[...new Set(d.case)],notes,evidence,dates,reviews};
 }
+function mergeBackup(d,replace = false) {
+  const data = normalizeBackup(privateData());
+  const clashes = [];
+  function resolve(id,label,mine,incoming) {
+    clashes.push(id + " · " + label);
+    return replace ? incoming : mine;
+  }
+  // A review or citation snapshot must describe one build. Compare its fields,
+  // but never splice together two revisions or their source lists.
+  function snapshot(id,label,mine,incoming) {
+    if (!mine || !incoming) return mine || incoming;
+    const keys = new Set([...Object.keys(mine),...Object.keys(incoming)]);
+    const changed = [...keys].filter(k => {
+      const a = mine[k], b = incoming[k];
+      return Array.isArray(a) ? a.length !== b.length || a.some((v,i)=>v !== b[i]) : a !== b;
+    });
+    return changed.length ? resolve(id,label + " (" + changed.join(", ") + ")",mine,incoming) : mine;
+  }
+  data.case = [...new Set([...data.case,...d.case])];
+  for (const [id,note] of Object.entries(d.notes)) {
+    const target = data.notes[id] ||= {};
+    for (const [key,label] of [["mark","Review mark"],...fields]) {
+      if (!note[key]) continue;
+      target[key] = target[key] && target[key] !== note[key] ?
+        resolve(id,label,target[key],note[key]) : note[key];
+    }
+    if (note.last) target.last = snapshot(id,"Last checked",target.last,note.last);
+  }
+  for (const [id,date] of Object.entries(d.dates)) {
+    const current = data.dates[id];
+    // The empty date explicitly selects all releases.
+    data.dates[id] = current !== undefined && current !== date ? resolve(id,"Selected filing",current,date) : date;
+  }
+  for (const [key,review] of Object.entries(d.reviews))
+    data.reviews[key] = snapshot(key,"Filing review",data.reviews[key],review);
+  const saved = new Map(data.evidence.map(b=>[bookmarkKey(b),b]));
+  for (const item of d.evidence) {
+    const key = bookmarkKey(item);
+    saved.set(key,snapshot(key,"Saved evidence",saved.get(key),item));
+  }
+  data.evidence = [...saved.values()];
+  return {data,clashes};
+}
 function previewImport(d) {
   const box = $("case-preview");
-  const clashes = [];
-  function merge(a,b,replace = false) {
-    for (const [id,v] of Object.entries(b)) {
-      if (Object.hasOwn(a,id) && JSON.stringify(v) !== JSON.stringify(a[id])) clashes.push(id);
-    }
-    return replace ? {...a,...b} : {...b,...a};
-  }
-  const old = Object.fromEntries(caseBookmarks.map(b=>[bookmarkKey(b),b]));
-  const incoming = Object.fromEntries(d.evidence.map(b=>[bookmarkKey(b),b]));
-  const join = replace => ({notes:merge(caseNotes,d.notes,replace),dates:merge(caseDates,d.dates,replace),
-    evidence:Object.values(merge(old,incoming,replace)),reviews:merge(reviews,d.reviews,replace)});
-  join(false);
+  const {data,clashes} = mergeBackup(d);
   box.innerHTML = `<h3>Review import</h3>${d.case.length} enrollments · ${d.evidence.length} saved items · ${Object.keys(d.notes).length} notes or marks
-    <p>${clashes.length ? "Conflicts on " + esc([...new Set(clashes)].join(", ")) : "No existing entries will be replaced."}</p>
+    ${clashes.length ? `<p>Conflicts on the following fields. Other changes will be merged.</p>
+      <ul>${clashes.map(s=>`<li>${esc(s)}</li>`).join("")}</ul>` : "<p>No conflicts. Existing entries will be kept.</p>"}
     <div class="actions"><button data-import="keep">${clashes.length ? "Merge, keep mine" : "Import"}</button>
     ${clashes.length ? '<button data-import="replace">Merge, use incoming</button>' : ""}<button data-import="cancel">Cancel</button></div>`;
   box.onclick = ev => {
     const action = ev.target.dataset.import;
     if (!action) return;
-    box.replaceChildren();
+    clearImportPreview("");
+    $("casenotesin").focus();
     if (action === "cancel") return;
-    const merged = join(action === "replace");
-    caseItems = [...new Set([...caseItems,...d.case])];
-    caseNotes = Object.assign(Object.create(null),merged.notes);
-    caseDates = merged.dates; reviews = merged.reviews; caseBookmarks = merged.evidence;
+    loadCase(action === "replace" ? mergeBackup(d,true).data : data);
     $("casestatus").textContent = caseSave() ? "Imported into this browser" : "Imported for this session only";
-    caseRefresh();
+    refreshCaseReviews();
   };
 }
 function runCaseExport(button,fn) {
@@ -399,7 +462,7 @@ addEventListener("DOMContentLoaded", () => {
     <details class="caseactions"><summary>Private backup &amp; import</summary>
       <p>Includes all notes, even for removed items, marks, reviews and saved evidence. Keep this file private.</p>
       <button id="casenotesout">Back up private notes</button>
-      <label>Import evidence or backup <input id="casenotesin" type="file" accept="application/json,.json"></label><div id="case-preview"></div>
+      <label>Import evidence or backup <input id="casenotesin" type="file" accept="application/json,.json"></label><div id="case-preview" aria-live="polite"></div>
     </details>
     <div id="casestatus" role="status"></div><div id="casebody"></div></section></details>`);
   const tray = $("casetray");
@@ -415,7 +478,7 @@ addEventListener("DOMContentLoaded", () => {
   $("casenotesin").onchange = async ev => {
     const file = ev.target.files[0]; ev.target.value = "";
     if (!file) return;
-    $("case-preview").replaceChildren(); $("casestatus").textContent = "";
+    clearImportPreview(""); $("casestatus").textContent = "";
     try { previewImport(parseBackup(await file.text())); }
     catch { $("casestatus").textContent = "Could not read this CareGraph file. Nothing imported."; }
   };
@@ -430,6 +493,11 @@ addEventListener("DOMContentLoaded", () => {
       caseToggle(t.dataset.caseToggle,t.dataset.date || (document.body.dataset.section === "networks" ? graphDate() : ""));
     }
     if (t.hasAttribute("data-case-open")) tray.open = false;
+    if (t.hasAttribute("data-case-recheck")) {
+      const item = t.closest("[data-case-item]");
+      reviewCaseItem(item);
+      $("casestatus").textContent = "Rechecked " + item.dataset.caseItem + (sessionOnly ? " · session only" : "");
+    }
     if (t.hasAttribute("data-remove-evidence")) { caseBookmarks.splice(+t.dataset.removeEvidence,1); caseSave(); caseRefresh(); }
     if (t.hasAttribute("data-erase-note")) {
       if (!confirm("Erase the private notes and mark for this item?")) return;
@@ -443,15 +511,9 @@ addEventListener("DOMContentLoaded", () => {
     const id = item.dataset.caseItem, note = caseNotes[id] ||= {};
     if (ev.target.matches("[data-case-mark]")) {
       note.mark = ev.target.value;
-      if (note.mark !== "reviewed") {
-        delete note.last;
-        caseSave();
-        caseDraw();
-        return;
-      }
-      setReview({id,revision:item.dataset.revision},caseDates[id] || tableMeta?.latest || LATEST,true);
-      caseDraw();
-      return;
+      // Only the first Reviewed selection records a check. Later mark changes
+      // must not acknowledge changed evidence without an explicit recheck.
+      if (note.mark === "reviewed" && !note.last) return reviewCaseItem(item);
     }
     if (ev.target.dataset.note) note[ev.target.dataset.note] = ev.target.value;
     caseSave();
