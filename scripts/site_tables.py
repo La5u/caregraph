@@ -156,7 +156,7 @@ def metric_record(indicators, n):
 
 
 TABLE_FIELDS = ("id", "name", "dba", "kind", "city", "state", "ccn", "npi", "address", "status",
-                "paid", "benes_2024", "first_seen", "last_seen", "shared_ccn", "revision")
+                "paid", "benes_2024", "first_seen", "last_seen", "shared_ccn", "revision", "ef")
 BAR_FIELDS = ("RE_ENRLMT_BAR_YRS", "REENRLMT_BAR_YRS", "RE_ENRLMT_BAR", "REENRLMT_BAR", "RE_ENROLLMENT_BAR", "RE_ENRLMT_BAR_END_DT")
 
 
@@ -204,9 +204,13 @@ def changes_for(enrollments, links, files, names, tokens=None):
     """Compare exact rows on each dataset's own calendar. Only public keys leave this function."""
     events = []
     calendars = {ds: release_pairs(files, ds) for ds in {f["ds"] for f in files}}
-    transitions = {}
+    transitions, switches = {}, {}
+    tokens = tokens or {}
+
     def emit(eid, before, after, event, detail="", **extra):
-        events.append({"id": eid, "before": before, "release": after, "event": event, "detail": detail, **extra})
+        row = {"id": eid, "before": before, "release": after, "event": event, "detail": detail, **extra}
+        events.append(row)
+        return row
 
     for eid, n in enrollments.items():
         seen = defaultdict(set)
@@ -218,8 +222,16 @@ def changes_for(enrollments, links, files, names, tokens=None):
             for before, after in calendars[ds]:
                 if (before in present) != (after in present):
                     added = after in present
-                    transitions[eid, after] = added
-                    emit(eid, before, after, "New enrollment" if added else "Enrollment no longer listed", ds, ds=ds)
+                    transitions[eid, ds, after] = (before, added)
+                    # Only combine opposite transitions across the very same pair of available files.
+                    other = next((s for s, dates in seen.items() if s != ds and (before, after) in calendars[s]
+                                  and (before in dates) == added and (after in dates) != added), None)
+                    if other:
+                        if added:
+                            switches[eid, before, after] = emit(eid, before, after, "Provider file series changed",
+                                other + " → " + ds, old_ds=other, ds=ds, shared_parties=[])
+                    else:
+                        emit(eid, before, after, "New enrollment" if added else "Enrollment no longer listed", ds, ds=ds)
                 elif prior and before in present:
                     left, right = identities[ds, before], identities[ds, after]
                     for field, label in (("name", "Agency name"), ("dba", "Trade name"), ("npi", "NPI"), ("ccn", "CCN")):
@@ -228,59 +240,97 @@ def changes_for(enrollments, links, files, names, tokens=None):
                             detail = (previous or "Unavailable") + " → " + (current or "Unavailable")
                             emit(eid, before, after, label + " changed", detail, ds=ds)
 
-    addresses = defaultdict(lambda: defaultdict(set))
+    def comparisons(eid, series, suffix):
+        # A series switch needs a single before/after comparison, even if a party
+        # or address is only present on one side. Never bridge a missing release.
+        for ds in sorted(series):
+            for before, after in calendars[ds]:
+                switch = switches.get((eid, before, after))
+                if switch:
+                    old_ds, new_ds = (switch[k].replace(" Enrollments", suffix) for k in ("old_ds", "ds"))
+                    if (before, after) in calendars.get(old_ds, ()) and (before, after) in calendars.get(new_ds, ()):
+                        if ds == old_ds or old_ds not in series:
+                            yield before, after, old_ds, new_ds, switch
+                        continue
+                yield before, after, ds, ds, None
+
+    def transition_info(eid, ds, before, after, added):
+        enrollment = ds.replace(" All Owners", " Enrollments")
+        if transitions.get((eid, enrollment, after), (None, None))[1] == added:
+            return {"transition": True}
+        # A different publication day in the same month is context only. Require
+        # consecutive releases, the same baseline, provider series and direction.
+        for start, end in calendars.get(enrollment, ()):
+            if (start == before and end != after and end[:7] == after[:7] and
+                    transitions.get((eid, enrollment, end)) == (before, added)):
+                return {"related_release": end}
+        return {}
+
+    addresses = defaultdict(lambda: defaultdict(lambda: defaultdict(set)))
     for (key, eid), link in links.items():
         if key.endswith(" *"):
             continue  # synthetic whole-building copy
-        # Work one party at a time. A large national graph cannot afford four full copies.
+        # Group the qualifying rows by party before comparing individual codes.
         roles = defaultdict(lambda: defaultdict(set))
         for record, indexes in link["recs"].items():
             if isinstance(record, str):
                 for i in indexes:
                     f = files[i]
-                    addresses[eid, f["ds"]][f["rel"]].add(key)
+                    addresses[eid][f["ds"]][f["rel"]].add(key)
                 continue
             _, code, role, pct, assoc, _ = record
             if code not in ("34", "35", "38", "43"):
                 continue
             for i in indexes:
                 f = files[i]
-                roles[f["ds"], code][f["rel"]].add((role, pct or "", assoc or ""))
-        for (ds, code), by_date in roles.items():
-            for before, after in calendars[ds]:
-                old, new = by_date.get(before, set()), by_date.get(after, set())
-                if old == new:
+                roles[f["ds"]][f["rel"]].add((role, pct or "", assoc or "", code))
+        for before, after, old_ds, ds, switch in comparisons(eid, roles, " All Owners"):
+            old = roles.get(old_ds, {}).get(before, set())
+            new = roles.get(ds, {}).get(after, set())
+            party = tokens.get(key, key)
+            if switch and old and new:
+                switch["shared_parties"].append(party)
+            if old == new:
+                continue
+            def change(event, code, left, right, **extra):
+                if switch:
+                    extra["old_ds"] = old_ds
+                label = names[key] + " · " + (code if "→" in code else sorted(right or left)[0][0])
+                emit(eid, before, after, event, label, party=party, code=code, ds=ds,
+                     old=sorted(left), new=sorted(right), **extra)
+
+            old_codes, new_codes = {r[3] for r in old}, {r[3] for r in new}
+            if old and new and old_codes != new_codes:
+                codes = ", ".join(sorted(old_codes)) + " → " + ", ".join(sorted(new_codes))
+                change("Owner/control role changed", codes, old, new)
+            for code in sorted(old_codes | new_codes):
+                left, right = ({r[:3] for r in rows if r[3] == code} for rows in (old, new))
+                if not left or not right:
+                    if not old or not new:
+                        change("Owner/control added" if new else "Owner/control removed", code, left, right,
+                               **transition_info(eid, ds if new else old_ds, before, after, bool(new)))
                     continue
-                def change(event):
-                    fields = dict(party=(tokens or {}).get(key, key), code=code, ds=ds,
-                                  old=sorted(old), new=sorted(new))
-                    if (not old or not new) and transitions.get((eid, after)) == bool(new):
-                        fields["transition"] = True
-                    emit(eid, before, after, event, names[key] + " · " + sorted(new or old)[0][0], **fields)
-                if not old or not new:
-                    change("Owner/control added" if new else "Owner/control removed")
-                else:
-                    # Keep the raw values for citations. Spelling 100 as 100.00 is not a change.
-                    old_shares = {Decimal(r[1]) for r in old if r[1]}
-                    new_shares = {Decimal(r[1]) for r in new if r[1]}
-                    if old_shares != new_shares:
-                        if not old_shares:
-                            change("Share newly reported")
-                        elif not new_shares:
-                            change("Share no longer reported")
-                        else:
-                            change("Reported share changed")
-                    if {r[2] for r in old} != {r[2] for r in new}:
-                        change("Association date changed")
-    for (eid, ds), by_date in addresses.items():
-        for before, after in calendars[ds]:
-            old, new = by_date[before], by_date[after]
+                # Preserve raw shares in citations but compare them as numbers.
+                a, b = ({Decimal(r[1]) for r in rows if r[1]} for rows in (left, right))
+                if a != b:
+                    change("Share newly reported" if not a else "Share no longer reported" if not b
+                           else "Reported share changed", code, left, right)
+                if {r[2] for r in left} != {r[2] for r in right}:
+                    change("Association date changed", code, left, right)
+
+    for (eid, before, after), switch in switches.items():
+        switch["shared_parties"].sort()
+    for eid, series in addresses.items():
+        for before, after, old_ds, ds, switch in comparisons(eid, series, " Enrollments"):
+            old = series.get(old_ds, {}).get(before, set())
+            new = series.get(ds, {}).get(after, set())
+            extra = {"old_ds": old_ds} if switch else {}
             if new - old:
                 moved = bool(old - new)
                 detail = ("; ".join(names[k] for k in sorted(old - new)) + " → " if moved else "")
                 detail += "; ".join(names[k] for k in sorted(new - old))
-                emit(eid, before, after, "Address moved" if moved else "Address added", detail, ds=ds)
-            elif old - new and transitions.get((eid, after)) is not False:
+                emit(eid, before, after, "Address moved" if moved else "Address added", detail, ds=ds, **extra)
+            elif old - new and (eid, ds, after) not in transitions:
                 emit(eid, before, after, "Address removed", "; ".join(names[k] for k in sorted(old - new)), ds=ds)
     rev_file = next((f for f in files if "Revoked" in f["ds"]), None)
     if rev_file:
@@ -288,6 +338,27 @@ def changes_for(enrollments, links, files, names, tokens=None):
             if n.get("rev_date") and n["rev_date"] != "None":
                 emit(eid, "", rev_file["rel"], "Revocation", "Effective " + n["rev_date"] + " · CMS extract observation", ds=rev_file["ds"])
     return sorted(events, key=lambda e: (e["release"], e["id"], e["event"], e["detail"]), reverse=True)
+
+
+def comparison_identity(n, files, before, after):
+    """Keep both enrollment observations separate from today's directory entry."""
+    dates = {files[i]["rel"]: i for i in n.get("ef", [])}
+
+    def fields(row):
+        return {key: row.get(key) for key in ("name", "state", "ccn")}
+
+    def filed(date):
+        if date not in dates:
+            return None
+        return fields(next((r for r in n.get("prior", []) if dates[date] in r["f"]), n))
+
+    # A revocation is a separate extract, even if it shares a publication date.
+    left, right = filed(before), filed(after) if before else None
+    result = {"left": left, "right": right}
+    latest = fields(n)
+    if dates and (right or left) != latest:
+        result["reference"] = {**latest, "date": max(dates)}
+    return result
 
 
 def make_catalog(graph, files, group_of, indicators=None, tokens=None):
@@ -303,14 +374,19 @@ def make_catalog(graph, files, group_of, indicators=None, tokens=None):
     pairs = defaultdict(list)
     for event in changes:
         pairs[event["before"], event["release"]].append(event)
-    for (before, after), events in pairs.items():
+    ordered_pairs = sorted(pairs, reverse=True)
+    changed_pairs = defaultdict(list)
+    for position, (before, after) in enumerate(ordered_pairs):
+        events = pairs[before, after]
         # Browsing one release pair must not require downloading every enrollment.
         by_agency = defaultdict(list)
         for e in events:
             by_agency[e["id"]].append(e)
+        for eid in by_agency:
+            changed_pairs[eid].append(position)
         details["changes/" + (before or "extract") + "_" + after] = {
             "events": events,
-            "agencies": {eid: {**{k: enr[eid].get(k) for k in ("name", "state", "ccn")},
+            "agencies": {eid: {**comparison_identity(enr[eid], files, before, after),
                                "revision": fingerprint(rows)} for eid, rows in sorted(by_agency.items())},
         }
     latest_changes = {}
@@ -319,7 +395,14 @@ def make_catalog(graph, files, group_of, indicators=None, tokens=None):
     for eid, n in enr.items():
         row = {k: n[k] for k in TABLE_FIELDS if n.get(k) is not None}
         if n.get("prior"):
-            row["prior"] = n["prior"]
+            row["prior"] = []
+            for prior in n["prior"]:
+                earlier = dict(prior)
+                # A changed provider identifier belongs to its own payment record.
+                if (prior["kind"], prior.get("ccn")) != (n["kind"], n.get("ccn")):
+                    ccn = prior.get("ccn")
+                    earlier["paid"] = graph["pay"].get((prior["kind"][:3], ccn), (None, None))[1] if ccn else None
+                row["prior"].append(earlier)
         row["group"] = group_of[eid] if isinstance(group_of[eid], int) else None
         rec = metric_record(indicators, n)
         details["m/" + eid] = rec
@@ -330,9 +413,13 @@ def make_catalog(graph, files, group_of, indicators=None, tokens=None):
             row["shared_ccn"] = True
         if eid in latest_changes:
             row["changed"] = latest_changes[eid]
+            row["pairs"] = changed_pairs[eid]
         rows.append(row)
     rows.sort(key=lambda n: (not bool(n.get("name")), (n.get("name") or "").upper(), n["id"]))
     address_rows = []
+    agencies = {n["id"]: n for n in rows}
+    previous = {(n["id"], i): {**r, "id": n["id"], "paid": r.get("paid", n.get("paid"))}
+                for n in rows for r in n.get("prior", []) for i in r["f"]}
     virtual_buildings = {key.split(" #")[0] + " *" for key in graph["virt_addr"]}
     for key, ids in graph["addr_enr"].items():
         if len(ids) < 2: continue
@@ -351,17 +438,24 @@ def make_catalog(graph, files, group_of, indicators=None, tokens=None):
                 latest = max(f["rel"] for f in files if f["ds"] in ds)
                 if latest in rs: current.add(eid)
                 listings.append({"id": eid, "address": raw, "first": rs[0], "last": rs[-1], "files": sorted(set(fs))})
+        # A provider's 2024 payment is not evidence of where it delivered services.
+        # Count its type/CCN once per address, using the identity in each cited file.
+        observations = [(files[i]["rel"], previous.get((r["id"], i), agencies[r["id"]]))
+                        for r in listings for i in r["files"]]
+        in_year = [n for date, n in observations if date.startswith("2024-")]
+        ever = payment_summary(n for _, n in observations)
         mt = graph["MULTITENANT"].get(key[1:]) or graph["MULTITENANT"].get(key[1:].removesuffix(" *"))
         flags = (["Multi-tenant checked"] if mt else []) + (["Executive suite"] if key in graph["virt_addr"] or key in virtual_buildings else [])
         address_rows.append({"id": aid, "address": graph["names"][key], "building": key in graph["bldg"],
                              "ever": len(ids), "current": len(current), "revoked": sum(enr[e]["status"] == "revoked" for e in ids),
                              "suite": " #" in key, "overlap": sorted(r for r, es in occupants.items() if len(es) > 1),
-                             **payment_summary(enr[e] for e in ids), "flags": flags})
+                             "listed_2024": len({n["id"] for n in in_year}), **payment_summary(in_year),
+                             "paid_ever": ever["paid"], "paid_providers_ever": ever["paid_providers"], "flags": flags})
         details["a/" + aid] = listings
     address_rows.sort(key=lambda n: (-n["current"], n["address"]))
     return {"agencies": rows, "agencies-first": rows[:100], "addresses": address_rows, "shared-ccns": by_ccn,
             "tables": {"count": len(rows), "states": sorted({n["state"] for n in rows if n.get("state")}),
-                       "pairs": sorted(pairs, reverse=True),
+                       "pairs": ordered_pairs,
                        "dates": sorted({f["rel"] for f in files if f["ds"].endswith(" Enrollments")}),
                        "change_count": len(changes),
                        "payments": payment_summary(rows),
@@ -410,7 +504,9 @@ def hospice_visit_comparisons(db, allowed):
                          and abs(v-volume) <= limit and abs(s-stay) <= limit)
             peers = [other for _, other in nsmallest(5, distances)]
         comparison = {}
-        for year, (_, _, metrics) in years.items():
+        # Database scan order can vary. Stable year order keeps identical files
+        # from changing the build ID recorded in every saved citation.
+        for year, (_, _, metrics) in sorted(years.items()):
             available = [billing[other][year][2] for other in peers if year in billing[other]]
             summary = {}
             for key, value in metrics.items():

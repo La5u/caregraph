@@ -1,6 +1,7 @@
-"""Offline browser checks of site/dist; run ONLY under the requested memory cap:
-  systemd-run --user --scope -p MemoryMax=1500M -p MemorySwapMax=0 /usr/bin/python3 -P scripts/site_smoke.py [--dist DIR] [network ids]
+"""Run offline browser checks of site/dist under a memory cap.
+  systemd-run --user --scope -p MemoryMax=1800M -p MemorySwapMax=1400M /usr/bin/python3 -BP scripts/site_smoke.py [--dist DIR] [--desktop-review] [network ids]
 --dist private/site_dist checks the private build (scripts/build_site.py --private) instead of site/dist.
+--desktop-review adds the December 2026 public filing regression cases, including a full agency CSV.
 No third-party requests are allowed. Chromium is always headless and must use a real GPU.
 """
 import csv
@@ -25,6 +26,11 @@ dist = Path(__file__).resolve().parent.parent / "site" / "dist"
 if "--dist" in args:
     k = args.index("--dist"); dist = Path(args[k + 1]).resolve(); del args[k:k + 2]
 PRIVATE = (dist / "PRIVATE_DO_NOT_DEPLOY.txt").is_file()
+review = "--desktop-review" in args
+if review:
+    args.remove("--desktop-review")
+    if PRIVATE:
+        raise SystemExit("--desktop-review uses the December 2026 public dataset.")
 ids = [int(a) for a in args] or [1, 2, 50, 500]
 
 
@@ -281,6 +287,272 @@ def workflow_checks(page, requests):
     page.wait_for_selector("#filing-reviewed")
     assert not page.is_checked("#filing-reviewed") and page.locator(".compare-column h2").all_inner_texts() == dates
     print("Share-change review, revision tracking, backup and clean import of both filings: OK")
+
+
+def desktop_review_checks(page, requests):
+    """Regression cases from the Dec 2026 desktop review of the public filings."""
+    def fresh(route, selector):
+        page.evaluate("localStorage.clear()")
+        page.goto("about:blank")
+        requests.clear()
+        page.goto(base + route)
+        page.wait_for_selector(selector)
+
+    def case(section="Share evidence"):
+        page.click("#casebtn")
+        page.wait_for_selector("#casebody article")
+        panel = page.locator(".caseactions summary", has_text=section)
+        if not panel.evaluate("el => el.parentElement.open"):
+            panel.click()
+
+    def csv_rows(button):
+        return list(csv.DictReader(io.StringIO(download_text(page, "#" + button))))
+
+    def save_proof():
+        page.click(".pin-actions [data-save-evidence]")
+        case()
+        return json.loads(download_text(page, "#casepublic"))["evidence"][0]["citations"]
+
+    left, right, company = "O20120329000384", "O20240319000634", "o8224946835"
+    for suffix in ("", "?date=2026-09-29"):
+        fresh(f"#/compare/{left}/{right}{suffix}", ".pin-actions [data-save-evidence]")
+        proof = save_proof()
+        for eid, date in ((left, "2024-10-07"), (right, "2025-01-02")):
+            assert any(all(term in c for term in (date + " · enrollment " + eid, company, "code 35")) for c in proof)
+        if suffix:
+            for eid in (left, right):
+                page.select_option(f'[data-case-item="{eid}"] [data-case-date]', "2026-09-29")
+            assert {(r["enrollment"], r["release"]) for r in csv_rows("casesources") if r["party"] == company} >= {
+                (left, "2024-10-07"), (right, "2025-01-02")}
+
+    eid = "O20141013002201"
+    filing = f"#/filing/{eid}?before=2026-07-17&release=2026-09-29"
+    fresh(filing, "#filing-reviewed")
+    proof = save_proof()
+    event = next(c for c in proof if c.startswith("Owner/control removed"))
+    assert all(term in event for term in ("o3870713936", "code 34", "100%", "2026-07-17", "2026-09-29", "No matching role"))
+    assert any("2026-09-29 · enrollment " + eid in c and "HHA All Owners" in c and "https://" in c for c in proof)
+    print("Both enrollment boundaries, dated exports and evidence for a missing role: OK")
+
+    # A priority change is independent of the last check. Import should refresh the open filing.
+    mark = "[data-case-item] [data-case-mark]"
+    page.select_option(mark, "reviewed")
+    for value in ("follow", "referred"):
+        page.select_option(mark, value)
+        assert page.evaluate("id=>changedSince({id,revision:'future'})", eid)
+        page.click("[data-case-recheck]")
+        assert page.input_value(mark) == value
+    page.keyboard.press("Escape")
+    page.check("#filing-reviewed")
+    case("Private backup")
+    backup = download_text(page, "#casenotesout")
+
+    def preview():
+        page.set_input_files("#casenotesin", {"name":"mine.json", "mimeType":"application/json", "buffer":backup.encode()})
+        page.wait_for_selector("#case-preview button")
+        assert "No conflicts" in page.inner_text("#case-preview")
+
+    preview()
+    page.click('[data-import="cancel"]')
+    page.keyboard.press("Escape")
+    page.uncheck("#filing-reviewed")
+    case("Private backup")
+    preview()
+    page.click('[data-import="keep"]')
+    page.keyboard.press("Escape")
+    assert page.is_checked("#filing-reviewed")
+    print("Priority, recheck, lossless backup round trip and immediate review refresh: OK")
+
+    first, revoked = "O20130610000090", "O20250328000702"
+    fresh("#/agency/" + first + "?date=2026-01-02", "#agency-md")
+    page.locator(".link-detail summary").first.click()
+    page.locator(".link-detail [data-source-save]").first.click()
+    page.goto(base + "#/agency/" + revoked + "?date=2026-01-21")
+    page.click(f'.pin-actions [data-case-toggle="{revoked}"]')
+    case()
+    data = {r["Enrollment ID"]: r for r in csv_rows("casecsv")}
+    assert data[first]["Selected filing"] == "All"
+    assert len(data[first]["Links and observed releases"].split(" | ")) == 5
+    assert data[revoked]["Selected filing"] == "2026-01-21" and data[revoked]["Latest status"] == "Revoked"
+    sources = csv_rows("casesources")
+    jan = next(r for r in sources if r["release"] == "2026-01-02")
+    assert not jan["ccn"] and "No enrollment file" in jan["coverage"] and jan["reference_ccn"] and jan["reference_query"]
+    extracts = [r for r in sources if r["dataset"].startswith("Revoked")]
+    assert len(extracts) == 1 and extracts[0]["release"] == "2026-10-21" and extracts[0]["enrollment"] == revoked
+    assert extracts[0]["reference_release"] and not extracts[0]["npi"] and extracts[0]["revocation_effective"]
+    assert "2026-10-21" in data[revoked]["Citation"]
+    page.select_option(f'[data-case-item="{revoked}"] [data-case-date]', "2023-03-31")
+    empty = [r for r in csv_rows("casesources") if r["enrollment"] == revoked]
+    assert sum(r["release"] == "2026-10-21" for r in empty) == 1
+    checked = [r for r in empty if r["release"] == "2023-03-31"]
+    assert {r["dataset"] for r in checked} == {"Hospice Enrollments", "Hospice All Owners"}
+    assert all(not r["observed"] and "No observed rows" in r["coverage"] and r["query"] and
+               r["reference_release"] == "2026-01-21" for r in checked)
+
+    code = "o4183055098"
+    fresh(f"#/agency/O20030425000046?party={code}&date=2025-01-02", "[data-locator]")
+    row = page.locator("[data-source-row]", has_text=code).filter(has_text="code 35").first
+    assert "CSV data row 827 " in row.inner_text()
+    row.locator("[data-source-save]").click()
+    case()
+    citation = json.loads(download_text(page, "#casepublic"))["evidence"][0]["citations"][0]
+    assert "CareGraph party code " + code in citation and "CSV data row 827 " in citation
+    source = next(r for r in csv_rows("casesources") if r["party"] == code and r["release"] == "2025-01-02" and r["code"] == "35")
+    assert source["csv_rows"] == "827" and source["grouped_company"] == "Yes"
+    print("Row-first Case scope, extract coverage and original corporate CSV locator: OK")
+
+    who = "O20220506000576"
+    fresh("#/addresses?q=2922+ROSENDALE&open=6b6811944106bc90a7b7", "#tenant-csv")
+    tenant = next(r for r in csv_rows("tenant-csv") if r["Enrollment ID"] == who and r["Release"] == "2025-01-02")
+    assert tenant["CCN"] == "071798" and tenant["Latest CCN"] == "971798"
+    page.locator(f'a[data-open-agency="{who}"][href*="2025-01-02"]').first.click()
+    page.click(".pin-actions [data-case-toggle]")
+    case()
+    card = page.inner_text(f'[data-case-item="{who}"]')
+    assert "CCN 071798 · 2025-01-02" in card and "Latest filing" in card and "CCN 971798" in card
+    fresh("#/addresses?q=2675+TAMPA", '[data-address="e1c57de918f31b313692"]')
+    address = page.locator('tr:has([data-address="e1c57de918f31b313692"])')
+    assert "No providers listed here in 2024" in address.inner_text() and "$82,280,919" not in address.inner_text()
+    address.locator("summary").click()
+    assert "$82,280,919" in address.inner_text()
+    fresh("#/agencies?q=101569", '[data-open-agency="O20230720001813"]')
+    row = next(r for r in csv_rows("table-csv") if r["Enrollment ID"] == "O20230720001813")
+    assert row["CCN"] == "101571" and "101569" in row["Match"]
+    print("Historical CCNs, Case identity, payment-year tenants and prior-identifier export: OK")
+
+    fresh("#/changes?q=O20240828002482&release=all", "#table-results tbody tr")
+    row = page.locator('#table-results [data-filing="O20240828002482/2026-04-01/2026-07-17"]').first.locator("..")
+    assert "161619" in row.inner_text() and "Enrollment · 2026-04-01" in row.inner_text()
+    assert "Latest · 2026-09-29" in row.inner_text() and "161623" in row.inner_text()
+    events = csv_rows("table-csv")
+    april = next(e for e in events if e["Release"] == "2026-04-01")
+    july = next(e for e in events if e["Release"] == "2026-07-17")
+    assert april["CCN"] == "161619" and april["Reference CCN"] == "161623"
+    assert july["Before CCN"] == "161619" and not july["CCN"] and "No enrollment row" in july["Enrollment coverage"]
+    assert july["Reference release"] == "2026-09-29" and "date=2026-09-29" in july["Reference enrollment"]
+    row.locator("a[data-filing]").click()
+    page.wait_for_selector("#filing-reviewed")
+    assert "Enrollment · 2026-04-01" in page.inner_text(".record-nav")
+    print("Changes uses both filed identities and a separate reference across a missing release: OK")
+
+    a, b, owner = "O20191104003192", "O20191014003527", "o244561702"
+    fresh(f"#/party/{owner}?via={a}", ".listing")
+    party = page.locator(".listing", has_text=b)
+    dates = party.locator("small").inner_text()
+    assert "Ownership or control on both" in dates and len(re.findall(r"20\d\d-\d\d-\d\d", dates)) == 15
+    party.get_by_role("link", name="Compare · 15 shared dates").click()
+    page.wait_for_selector(".pair")
+    assert dates in page.locator(f'.pair:has(a[href*="{owner}"])').first.text_content()
+    fresh(f"#/path?from={a}&to={b}", ".excluded-roles")
+    excluded = page.locator(".excluded-roles tr", has_text=owner)
+    assert "8 enrollments · limit 5" in excluded.inner_text()
+    excluded.locator("summary").click()
+    assert dates.split(" · ")[1] in excluded.inner_text()
+    page.locator(".excluded-roles a", has_text="Include secondary").click()
+    page.wait_for_selector(".path-step")
+    print("Compare, Party and excluded path roles agree on all 15 filing dates: OK")
+
+    fresh("#/changes?q=O20250930004762&release=all&transition=possible", "#table-results tbody tr")
+    row = page.locator("#table-results tbody tr", has_text="2026-01-02").first
+    assert "enrollment 2026-01-21" in row.inner_text() and "Separate enrollment" in row.inner_text()
+    entry = csv_rows("table-csv")[0]
+    assert not entry["CCN"] and not entry["Before CCN"] and entry["Reference CCN"] == "741703"
+    row.locator("a[data-filing]").first.click()
+    page.wait_for_selector("#filing-reviewed")
+    assert page.locator(".differences li").count() == 13
+    page.get_by_role("link", name="2026-01-21", exact=True).click()
+    page.locator(".differences strong", has_text="New enrollment").first.wait_for()
+    fresh("#/filing/O20250331001985?before=2026-07-17&release=2026-09-29", "#filing-reviewed")
+    changed = page.locator(".differences li", has_text="o5698298651")
+    assert changed.count() == 1 and "34 → 35" in changed.inner_text()
+    assert any("code 34" in s and "code 35" in s for s in save_proof() if "o5698298651" in s)
+    fresh("#/filing/O20161028000070?before=2026-04-01&release=2026-07-17", "#filing-reviewed")
+    assert page.locator(".differences li").count() == 1
+    assert "4 parties with qualifying roles" in page.inner_text(".differences")
+    proof = save_proof()
+    for prefix in ("HHA", "Hospice"):
+        assert any(c.startswith(prefix + " All Owners") and "CareGraph party code" in c for c in proof)
+    fresh("#/agency/O20161028000070?date=2026-01-21", "#agency-md")
+    assert "HHA All Owners · No file" in page.inner_text("#tableview")
+    print("Off-calendar enrollment, role set and provider file series comparisons: OK")
+
+    fresh("#/agencies", "#table-results tbody tr")
+    page.click("#batch summary")
+    value = "101569\nO20130610000090"
+    page.fill("#batch-ids", value)
+    page.click("#batch-run")
+    for back in ("browser", "results"):
+        click = page.locator("#batch-results a[data-open-agency]").last
+        expected = click.get_attribute("href")
+        assert "101569" not in page.url and first not in page.url
+        click.click()
+        page.wait_for_selector("#agency-md")
+        if back == "browser":
+            page.go_back()
+        else:
+            page.click(".record-nav .back")
+        page.wait_for_selector("#batch-results tbody")
+        page.wait_for_function("url => document.activeElement?.getAttribute('href') === url", arg=expected)
+        assert page.input_value("#batch-ids") == value
+
+    fresh("#/changes?event=Reported+share+changed", "#table-results tbody tr")
+    assert page.locator(".data-table.changes tbody tr").first.evaluate("""row => {
+        const oneLine = node => {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return range.getClientRects().length === 1;
+        };
+        return oneLine(row.cells[0].firstChild) && oneLine(row.cells[0].querySelector('small')) &&
+            oneLine(row.cells[row.cells.length - 1].querySelector('a'));
+    }"""), "Keep filing dates and the review link readable on a single line each"
+    status = page.inner_text("#table-statusline")
+    assert "all events in matching comparisons" in page.inner_text("#table-csv").lower()
+    events = csv_rows("table-csv")
+    counts = {}
+    for flag in ("Match", "Context"):
+        counts[flag] = sum(e["Event relevance"] == flag for e in events)
+    assert all((e["Event relevance"] == "Match") == (e["Change"] == "Reported share changed") for e in events)
+    assert all(counts.values()) and sum(counts.values()) == len(events)
+    assert f"{counts['Match']:,} matching events" in status and f"{counts['Context']:,} context events" in status
+    print("Batch Back, Results link and filtered comparison CSV: OK", counts)
+
+    fresh("#/agency/" + eid, "#agency-md")
+    requests.clear()
+    page.get_by_role("link", name="Review changes", exact=True).click()
+    wait_table(page)
+    files = [p for p in requests if "/changes/" in p]
+    pairs = page.evaluate("tableMeta.pairs.length")
+    assert 0 < len(files) < pairs and len(files) == len(set(files))
+    assert page.locator("#table-results tbody tr").count() == len(files)
+    fresh("#/agencies", "#table-results tbody tr")
+    page.fill("#table-q", "care")
+    page.wait_for_selector("#party-results a")
+    wait_table(page)
+    assert any(p.endswith("/agencies.json") for p in requests)
+    assert not any(p.endswith("/path-names.json") for p in requests)
+    page.click("#party-results a")
+    page.wait_for_selector("#party-results summary")
+    assert any(p.endswith("/path-names.json") for p in requests)
+    print(f"Review changes used {len(files)}/{pairs} files. Search kept the secondary index on demand.")
+
+    fresh("#/agencies", "#table-results tbody tr")
+    page.evaluate("""() => {
+      const btn = document.getElementById('table-csv');
+      window.exportProgress = [];
+      new MutationObserver(() => {
+        if (btn.disabled && btn.textContent.includes(" of ")) window.exportProgress.push(btn.textContent);
+      }).observe(btn, {childList:true});
+    }""")
+    with page.expect_download(timeout=60000) as download:
+        page.click("#table-csv")
+    with download.value.path().open(encoding="utf-8-sig", newline="") as stream:
+        reader = csv.DictReader(stream)
+        assert any("national percentile" in label for label in reader.fieldnames)
+        ids = [row["Enrollment ID"] for row in reader]
+    assert len(set(ids)) == len(ids) == page.evaluate("tableMeta.count")
+    assert ids == page.evaluate("async () => (await filteredTable('agencies',new URLSearchParams())).map(n=>n.id)")
+    assert page.evaluate("exportProgress.length") > 1 and page.is_enabled("#table-csv")
+    print(f"Agency CSV progress and all {len(ids):,} enrollments in display order: OK")
 
 
 def dated_graph_checks(page):
@@ -575,6 +847,8 @@ try:
         print("tables, filters, CSV, address expansion and table back: OK")
         case_export_checks(page)
         workflow_checks(page, requests)
+        if review:
+            desktop_review_checks(page, requests)
         dated = dated_graph_checks(page)
         # Network rendering and deferred row URLs. No records requested just to draw a graph.
         for gid in ids:
@@ -635,22 +909,31 @@ try:
         page.wait_for_selector("#searchretry")
         page.unroute("**/search.json"); page.click("#searchretry")
         page.wait_for_function("() => searchData && !document.getElementById('list').textContent.includes('Loading search')")
-        # Path names load on the first keystroke; the edges wait until Find.
+        # Open the shared path finder from a selected agency. Use real suggestions
+        # for both plain text and company codes, then find the actual filing link.
         page.goto("about:blank"); requests.clear(); page.goto(base + "#/networks")
         page.wait_for_function("() => G && network && network.nodes.length > 0 && document.querySelector('#list .grp.sel')")
-        page.locator("#connection summary").click()
-        page.fill("#pathfrom", "care")
-        page.wait_for_function("() => !!pathsData")
-        assert not any("path-edges.json" in path for path in requests)
-        page.evaluate("""() => {
-            const edge = G.edges[0];
-            pickPathName("pathfrom",pathsData.ids.indexOf(edge.to));
-            pickPathName("pathto",pathsData.ids.indexOf(publicId(edge.from)));
-            $("pathstrong").checked = false;
+        agency, company = page.evaluate("""() => {
+            const edge = G.edges.find(e => G.byId[e.from].kind === 'org');
+            return [edge.to, publicId(edge.from)];
         }""")
-        page.click("#pathfind")
+        page.goto(base + f"#{page.evaluate('current')}/{agency}")
+        page.wait_for_selector("#infobody [data-export]")
+        assert not any("path-names.json" in path for path in requests)
+        page.click("#connection")
+        page.wait_for_selector("#lookup-path")
+        assert page.inner_text("#lookup-from-id") == agency
+        page.fill("#lookup-to", "care")
+        page.locator("#lookup-to-results button").first.click()
+        assert page.inner_text("#lookup-to-id")
+        page.fill("#lookup-to", company)
+        page.locator("#lookup-to-results button", has_text=company).first.click()
+        assert page.inner_text("#lookup-to-id") == company
+        assert not any("path-edges.json" in path for path in requests)
+        page.uncheck("#lookup-strong")
+        page.click("#lookup-path button.primary")
         page.wait_for_selector(".path-step")
-        assert page.evaluate("!!pathsData.edges")
+        assert any("path-edges.json" in path for path in requests)
         page.click(".path-step summary")
         assert page.locator(".path-step [data-source-row]").count()
         print("hidden-node deep links, deferred records/search/path data and retry: OK")

@@ -88,7 +88,7 @@ function fillAgencyExtra(n,version) {
 const TABLE_COLS = {
   agencies:[["name","Agency / enrollment"],["city","Location"],["kind","Type"],["ccn","CCN / NPI"],["status","Status"],
     ["paid","2024 Medicare"],["group","Network"],["","Hospice checks"],["","Case"]],
-  addresses:[["address","Address"],["ever","Ever listed"],["current","Latest"],["revoked","Revoked"],["paid","2024 Medicare"],["","Shared releases"],["","Labels"]],
+  addresses:[["address","Address"],["ever","Ever listed"],["current","Latest"],["revoked","Revoked"],["paid","2024 payments · listed in 2024"],["","Shared releases"],["","Labels"]],
   changes:[["release","Files"],["name","Agency"],["state","State"],["event","Changes"],["detail","First difference"],["","Review"]]
 };
 const agencyStatus = n => n.status === "active" ? "Active" : n.status === "revoked" ? "Revoked" : "Past";
@@ -119,14 +119,49 @@ const pairKey = ([before,after]) => before + "|" + after;
 const pairLabel = ([before,after]) => before ? before + " → " + after : after + " · revocation extract";
 const chosenPair = params => params.get("release") || pairKey(tableMeta.pairs[0]);
 const filingHash = g => hrefQuery("#/filing/" + encodeURIComponent(g.id),{before:g.before,release:g.release});
-async function loadChanges(key) {
-  const pairs = tableMeta.pairs.filter(p => key === "all" || pairKey(p) === key);
-  if (!pairs.length) throw new Error("Missing release pair");
+async function loadChanges(key, enrollment = "") {
+  let pairs = tableMeta.pairs;
+  if (key !== "all") {
+    pairs = pairs.filter(p=>pairKey(p) === key);
+    if (!pairs.length) throw new Error("Missing release pair");
+  } else if (enrollment) {
+    // The tiny enrollment shard points directly to its changed release pairs.
+    const n = await shardItem("u",enrollment,true);
+    pairs = (n?.pairs || []).map(i=>pairs[i]);
+  }
   const parts = await mapLimited(pairs,async ([before,after]) => {
     const data = await tableData("changes/" + (before || "extract") + "_" + after);
-    return groupChanges(data.events).map(g=>({...g,...data.agencies[g.id]}));
+    const events = enrollment ? data.events.filter(e=>e.id === enrollment) : data.events;
+    return groupChanges(events).map(g=>{
+      const entry = data.agencies[g.id], {left,right,reference} = entry;
+      // Use the filing under review. Fall back only to a visibly dated reference.
+      const identityDate = right ? g.release : left ? g.before : reference?.date || "";
+      return {...g,...entry,...(right || left || reference),identityDate};
+    });
   });
   return parts.flat();
+}
+function comparisonCoverage(n) {
+  if (!n.before) return "Separate revocation extract";
+  if (!n.left && !n.right) return "No enrollment row on either date";
+  if (!n.right) return "No enrollment row on " + n.release;
+  if (!n.left) return "No enrollment row on " + n.before;
+  return "Enrollment rows on both dates";
+}
+function comparisonReference(n) {
+  const x = n.reference;
+  const shown = n.right || n.left;
+  const gap = !n.right ? `<small>${esc(comparisonCoverage(n))}</small>` : "";
+  const previous = !n.right && n.left ? `<small>Enrollment · ${esc(n.before)}</small>` : "";
+  const latest = x ? `<small><a href="${esc(agencyHash(n,x.date))}">${shown ? "Latest" : "Separate enrollment"} · ${esc(x.date)}</a>${shown ?
+    " · " + esc([x.name,x.state,x.ccn].filter(Boolean).join(" · ")) : ""}</small>` : "";
+  return previous + gap + latest;
+}
+function matchesTransition(n,filter) {
+  if (filter === "yes") return n.transition;
+  if (filter === "possible") return !!n.related_release;
+  if (filter === "series") return n.series;
+  return filter !== "no" || !(n.transition || n.related_release || n.series);
 }
 const isReviewed = g => !!reviews[g.key] && (!g.revision || reviews[g.key].revision === g.revision);
 const addressKind = r => r.building ? "Same building" : r.suite ? "Same suite" : "Same address · suite unspecified";
@@ -150,7 +185,7 @@ async function matchIdentifier(q) {
 async function filteredTable(kind,params) {
   const q = (params.get("q") || "").trim().toUpperCase();
   const exact = kind === "agencies" && exactLookup(q,params);
-  const rows = kind === "changes" ? await loadChanges(chosenPair(params)) :
+  const rows = kind === "changes" ? await loadChanges(chosenPair(params),/^O\d{14}$/.test(q) ? q : "") :
     exact ? await matchIdentifier(q) : await tableData(kind);
   const wanted = (params.get("ind") || "").split(",").filter(k=>Object.hasOwn(tableMeta.indicators,k));
   const event = params.get("event"), transition = params.get("transition"), reviewed = params.get("reviewed");
@@ -159,8 +194,8 @@ async function filteredTable(kind,params) {
       (!q || [n.address,...n.flags].join(" ").toUpperCase().includes(q));
     if (params.get("state") && n.state !== params.get("state")) return false;
     if (kind === "changes") return (!event || n.events.some(e=>e.event === event)) &&
-      (!transition || n.transition === (transition === "yes")) && (!reviewed || isReviewed(n) === (reviewed === "yes")) &&
-      (!q || [n.name,n.id,n.ccn,n.detail,...n.events.map(e=>e.party)].join(" ").toUpperCase().includes(q));
+      matchesTransition(n,transition) && (!reviewed || isReviewed(n) === (reviewed === "yes")) &&
+      (!q || [n.name,n.id,n.ccn,n.left?.name,n.left?.ccn,n.reference?.name,n.reference?.ccn,n.detail,...n.events.flatMap(e=>[e.party,...(e.shared_parties || [])])].join(" ").toUpperCase().includes(q));
     return (!params.get("type") || n.kind === params.get("type")) &&
       (!params.get("status") || agencyStatus(n) === params.get("status")) &&
       wanted.every(k=>agencyInd(n).includes(k)) && (!q || enrollmentMatch(n,q,exact));
@@ -177,7 +212,10 @@ async function filteredTable(kind,params) {
 function tableFilterChange() {
   clearTimeout(tableTimer);
   const params = tableParams();
-  if (params.get("q") !== $("table-q").value) params.delete("partial");
+  if (params.get("q") !== $("table-q").value) {
+    params.delete("partial");
+    params.delete("related");
+  }
   for (const input of document.querySelectorAll("[data-filter]")) {
     const key = input.dataset.filter;
     if (input.value) params.set(key,input.value); else params.delete(key);
@@ -201,8 +239,8 @@ function tableShell(kind,params) {
   const agencies = kind === "agencies", addresses = kind === "addresses";
   const title = agencies ? "Agencies" : addresses ? "Addresses" : "Changes";
   const intro = agencies ? "Find a Medicare hospice or home health filing, then follow the people, companies and addresses it lists." :
-    addresses ? "Check whether agencies appeared at a shared address in the same release. Totals across overlapping rows cannot be added." :
-    "Review one enrollment across consecutive files of the same dataset. A difference may reflect a correction or filing gap.";
+    addresses ? "Payments cover each provider’s full year, wherever services occurred. Overlapping address totals cannot be added." :
+    "Compare consecutive releases. Check for enrollment changes, corrections and filing gaps before inferring turnover.";
   const hint = agencies ? "Agency, ID, CCN, NPI, city, address, company or person code" :
     addresses ? "Street, city, state or published label" : "Agency, ID, CCN or public party code";
   const states = addresses ? "" : filterMenu("state","State",tableMeta.states,"All states");
@@ -213,7 +251,7 @@ function tableShell(kind,params) {
       filterMenu("overlap","Listed together",[["ever","At least once"],["never","Different releases"],...tableMeta.dates.slice().reverse()],"Any timing") :
       filterMenu("release","Release pair",[...tableMeta.pairs.map(p=>[pairKey(p),pairLabel(p)]),["all","All pairs · larger download"]]) +
       filterMenu("event","Change",tableMeta.events,"All changes") +
-      filterMenu("transition","Enrollment change",[["yes","Coincides with role"],["no","Other comparisons"]],"All comparisons") +
+      filterMenu("transition","Enrollment change",[["yes","Same release date"],["possible","Possibly related dates"],["series","Provider series changed"],["no","Other comparisons"]],"All comparisons") +
       filterMenu("reviewed","Local review",[["no","To review"],["yes","Reviewed"]],"Any status");
   const advanced = agencies ? `<details id="table-advanced" class="inline-tools"><summary>Hospice indicators</summary>
     <fieldset><legend>Match all selected checks</legend>${Object.entries(tableMeta.indicators).map(([k,x]) =>
@@ -225,7 +263,7 @@ function tableShell(kind,params) {
   $("tableview").innerHTML = `<div class="page">
     <header class="page-intro"><div><h1>${title}</h1><p>${intro}</p></div><div class="actions">
     ${agencies ? '<a href="#/path" class="button">Find a connection</a>' : ""}
-    <button id="table-csv">Export filtered CSV</button></div></header>
+    <button id="table-csv" aria-live="polite">${exportLabel(kind)}</button></div></header>
     <div class="tablefilters"><label class="query">Search<input id="table-q" data-filter="q" type="search" placeholder="${hint}"></label>
     ${states}${filters}<a class="reset" href="#/${kind}">Reset</a></div>
     <div class="tool-row">${advanced}<details class="inline-tools"><summary>Reading the data</summary>
@@ -284,9 +322,10 @@ async function tableRoute() {
 function enrollmentAnchor(n,date = "",label = "") {
   return `<a data-open-agency="${esc(n.id)}" href="${esc(agencyHash(n,date))}">${esc(label || titleOf(n))}</a>`;
 }
+let batchVersion = 0;
 async function batchLookup() {
-  const box = $("batch-results");
-  const queries = [...new Set($("batch-ids").value.split(/[\s,;]+/).filter(Boolean).map(s=>s.toUpperCase()))];
+  const box = $("batch-results"), version = ++batchVersion, pasted = $("batch-ids").value;
+  const queries = [...new Set(pasted.split(/[\s,;]+/).filter(Boolean).map(s=>s.toUpperCase()))];
   box.textContent = "Looking up identifiers…";
   try {
     const bulk = queries.length > 12 || !!tableRows.agencies;
@@ -298,12 +337,16 @@ async function batchLookup() {
     for (const n of rows) for (const q of new Set([n.id,n.ccn,n.npi,...(n.prior || []).flatMap(r=>[r.ccn,r.npi])])) {
       if (q) hits.get(q.toUpperCase())?.push(n);
     }
+    if (version !== batchVersion || !box.isConnected) return;
+    box.dataset.lookup = pasted;
     const result = [...hits.entries()].map(([q,rows])=>`<tr><th>${esc(q)}</th>
       <td>${rows.length > 1 ? `Ambiguous · ${rows.length}` : rows.length ? "Exact match" : "No match"}</td>
       <td>${rows.map(n=>`${enrollmentAnchor(n)} · ${esc(enrollmentMatch(n,q,true))} · ${esc(n.id)} <button data-case-toggle="${esc(n.id)}">Save</button>`).join("<br>")}</td></tr>`);
     box.innerHTML = queries.length ? `<p>All enrollments · table filters excluded</p><table class="metrics">${result.join("")}</table>` : "Paste at least one ID.";
     caseRefresh();
-  } catch { showFailure(box,"Could not load the agency list.",batchLookup); }
+  } catch {
+    if (version === batchVersion && box.isConnected) showFailure(box,"Could not load the agency list.",batchLookup);
+  }
 }
 async function relatedMatches(q,version) {
   const box = $("party-results");
@@ -318,6 +361,7 @@ async function relatedMatches(q,version) {
       `<details class="inline-tools" ${p.ids[ids[0]].toUpperCase() === q.toUpperCase() || ids.length === 1 ? "open" : ""}>
       <summary>${({o:"Companies",p:"Person codes",a:"Addresses"})[k]} · ${ids.length.toLocaleString()}</summary>
       <div class="more-results" data-group="${k}"></div></details>`).join("");
+    if (!box.childElementCount) box.textContent = "No matching companies, person codes or addresses.";
     for (const section of box.querySelectorAll("[data-group]")) {
       const ids = groups[section.dataset.group];
       const draw = count => {
@@ -351,14 +395,30 @@ function tableRowHTML(kind,n,query) {
   }
   if (kind === "changes") {
     return `<tr><td>${esc(n.release)}<small>${n.before ? "vs " + esc(n.before) : "Extract"}</small></td>
-      <td><a data-filing="${esc(n.key)}" href="${esc(filingHash(n))}">${esc(titleOf(n))}</a><small>${esc(n.id)} · ${esc(n.ccn)}</small></td>
-      <td>${esc(n.state)}</td><td>${esc(n.event)}${n.transition ? "<small>Role and enrollment changed together</small>" : ""}</td>
+      <td><a data-filing="${esc(n.key)}" href="${esc(filingHash(n))}">${esc(titleOf(n))}</a><small>${esc(n.id)}${n.ccn ? " · " + esc(n.ccn) : ""}</small>${comparisonReference(n)}</td>
+      <td>${esc(n.state)}</td><td>${esc(n.event)}${n.transition ? "<small>Role and enrollment changed on the same release date</small>" : ""}
+        ${n.related_release ? `<small>Possibly related · owners ${esc(n.release)} · enrollment ${esc(n.related_release)}</small>` : ""}</td>
       <td>${esc(n.events[0].detail)}${n.events.length > 1 ? `<small>+ ${n.events.length-1} more</small>` : ""}</td>
       <td><a href="${esc(filingHash(n))}" data-filing="${esc(n.key)}">${isReviewed(n) ? "Reviewed" : "Review"} →</a></td></tr>`;
   }
   return `<tr><td><button data-address="${n.id}" aria-expanded="false">${esc(n.address)}</button><small>${addressKind(n)}</small></td>
-    <td>${n.ever}</td><td>${n.current}</td><td>${n.revoked}</td><td>${fmt$(n.paid)}<small>${n.paid_providers} paid provider${n.paid_providers === 1 ? "" : "s"}</small></td>
-    <td>${n.overlap.length ? `${n.overlap.length} · latest ${n.overlap.at(-1)}` : "Different releases only"}</td><td>${esc(n.flags.join(" · "))}</td></tr>`;
+    <td>${n.ever}</td><td>${n.current}</td><td>${n.revoked}</td><td>
+      ${n.listed_2024 ? addressPayments(n.paid,n.paid_providers) : "No providers listed here in 2024"}
+      <details class="address-payments"><summary>2024 payments to providers ever listed here</summary>
+        ${addressPayments(n.paid_ever,n.paid_providers_ever)}</details></td>
+    <td>${n.overlap.length ? `${n.overlap.length}<small>Latest ${n.overlap.at(-1)}</small>` : "Different releases only"}</td><td>${esc(n.flags.join(" · "))}</td></tr>`;
+}
+function addressPayments(paid,count) {
+  return paid == null ? "No amount published" : `${esc(fmt$(paid))}<small>${count} paid provider${count === 1 ? "" : "s"}</small>`;
+}
+function changeCounts(rows,event) {
+  let total = 0, matches = 0;
+  for (const g of rows) {
+    total += g.events.length;
+    if (event) matches += g.events.filter(e=>e.event === event).length;
+  }
+  return event ? `${matches.toLocaleString()} matching events · ${(total-matches).toLocaleString()} context events` :
+    `${total.toLocaleString()} source changes`;
 }
 function pager(total,page,position = "above") {
   const pages = Math.ceil(total / TABLE_SIZE);
@@ -376,7 +436,17 @@ async function renderTable(restore = false) {
   box.inert = true;
   box.setAttribute("aria-busy","true");
   const exact = kind === "agencies" && exactLookup(query,params);
-  const related = kind === "agencies" && !exact && relatedMatches(query,version);
+  let related;
+  if (kind === "agencies" && !exact) {
+    const box = $("party-results");
+    if (params.has("related") || /^(?:[op]\d{8,10}|[A-Z2-7]{16})$/i.test(query)) {
+      related = relatedMatches(query,version);
+    } else if (query.length >= 3) {
+      const all = new URLSearchParams(params);
+      all.set("related","1");
+      box.innerHTML = `<a class="button" href="#/agencies?${esc(all.toString())}">Search companies, person codes and addresses for “${esc(query)}”</a>`;
+    } else box.replaceChildren();
+  }
   if (exact) {
     const all = new URLSearchParams(params);
     all.set("partial","1");
@@ -396,7 +466,7 @@ async function renderTable(restore = false) {
       `<th scope="col" ${k === key ? `aria-sort="${desc ? "descending" : "ascending"}"` : ""}><button data-sort="${k}">${esc(label)}${k === key ? desc ? " ↓" : " ↑" : ""}</button></th>` :
       `<th scope="col">${esc(label)}</th>`).join("");
     const summary = kind === "agencies" ? `enrollments · ${totalsText(first ? tableMeta.payments : paymentSummary(rows))}` :
-      kind === "addresses" ? "addresses or buildings" : `comparisons · ${rows.reduce((n,g)=>n + g.events.length,0).toLocaleString()} source changes`;
+      kind === "addresses" ? "addresses or buildings" : `comparisons · ${changeCounts(rows,params.get("event"))}`;
     status.innerHTML = `<div><strong>${total.toLocaleString()}</strong> ${esc(summary)}</div>${pager(total,page)}`;
     box.innerHTML = total ? `<div class="table-scroll"><table class="data-table ${kind}"><thead><tr>${headers}</tr></thead>
       <tbody>${displayed.map(n=>tableRowHTML(kind,n,query)).join("")}</tbody></table></div>${pager(total,page,"below")}` :
@@ -414,7 +484,19 @@ async function renderTable(restore = false) {
     const saved = restore && history.state;
     if (saved?.focus && related) await related;
     if (version !== tableVersion) return;
-    const target = saved?.focus && [...box.querySelectorAll("[data-open-agency],[data-filing]")].find(a=>
+    let target;
+    if (kind === "agencies" && saved?.batch) {
+      $("batch").open = true;
+      $("batch-ids").value = saved.batch.lookup;
+      if (saved.batch.lookup) await batchLookup();
+      if (version !== tableVersion) return;
+      $("batch-ids").value = saved.batch.text;
+      const batch = $("batch-results");
+      batch.scrollTop = saved.batch.offset;
+      target = batch.querySelectorAll("[data-open-agency]")[saved.batch.index];
+      if (target?.dataset.openAgency !== saved.focus) target = null;
+    }
+    target ||= saved?.focus && [...box.querySelectorAll("[data-open-agency],[data-filing]")].find(a=>
       (a.dataset.openAgency || a.dataset.filing) === saved.focus);
     if (target) {
       target.focus({preventScroll:true}); $("tableview").scrollTop = saved.offset || 0;
@@ -436,14 +518,20 @@ function tenantMatrix(rows,selected,together) {
   const body = showing.map(r => {
     const common = subject && subject !== r ? sharedDates(r.dates,subject.dates) : [];
     const marks = dates.map(date=>{
-      const match = r.dates.includes(date), exists = seen.has(fileKind(r) + "/" + date);
-      const label = (match ? "Listed" : exists ? "Absent from file" : "No file") + " · " + date;
+      const identity = identityAt(r,INDEX.files,date);
+      const match = r.dates.includes(date), exists = seen.has(fileKind(identity || r) + "/" + date);
+      const label = esc([(match ? "Listed" : exists ? "Absent from file" : "No file"),date,
+        match && identity?.name,match && identity?.ccn && "CCN " + identity.ccn].filter(Boolean).join(" · "));
       const mark = match ? `<a aria-label="${label}" href="${agencyHash(r,date)}" data-open-agency="${esc(r.id)}">●</a>` : exists ? "–" : "×";
       return `<td class="${match ? common.includes(date) ? "same" : "observed" : exists ? "" : "gap"}" title="${label}">${mark}</td>`;
     }).join("");
-    return `<tr class="${r.id === selected ? "chosen" : ""}"><th scope="row">${enrollmentAnchor(r)} <small>${esc(r.id)} · ${esc(r.ccn || "")}</small>
+    return `<tr class="${r.id === selected ? "chosen" : ""}"><th scope="row">${enrollmentAnchor(r)} <small>${esc(r.id)} · Latest filing · CCN ${esc(r.ccn || "—")}</small>
       <details><summary>CMS spellings (${r.variants.length})</summary>${r.variants.map(v=>
-        `<p>${esc(v.address)}<br>${v.files.map(i=>sourceLink(enrollmentUrl(INDEX.files,i,r.id),INDEX.files[i].rel)).join(" ")}</p>`).join("")}</details>
+        `<p>${esc(v.address)}<br>${v.files.map(i=>{
+          const x = identityForFile(r,i);
+          return sourceLink(enrollmentUrl(INDEX.files,i,r.id),INDEX.files[i].rel) +
+            (x !== r ? " · " + esc([x.name,x.ccn && "CCN " + x.ccn].filter(Boolean).join(" · ")) : "");
+        }).join("<br>")}</p>`).join("")}</details>
       ${subject && subject !== r ? `<a href="${esc(compareHash(subject.id,r.id))}">Compare · ${common.length} shared dates</a>` : ""}</th>${marks}</tr>`;
   }).join("");
   return `<p>${showing.length} enrollments · ● listed · – absent · × no enrollment file. A shared date alone cannot establish co-occupancy.</p>
@@ -495,13 +583,13 @@ async function expandAddress(button,restore = false) {
     $("tenant-link").onclick = () => copyText(location.href);
     $("tenant-csv").onclick = () => {
       const selected = rows.find(r=>r.id === tenant.value);
-      const out = [["Enrollment ID","Agency","CCN","Raw address","Release","File","CMS query","Original file","Shared with selected enrollment","Selected enrollment","Build"]];
+      const out = [["Enrollment ID","Agency","CCN","Raw address","Release","File","CMS query","Original file","Shared with selected enrollment","Selected enrollment","Type","NPI","Latest agency","Latest CCN","Build"]];
       for (const n of rows) {
         if (selected && together.checked && !sharedDates(n.dates,selected.dates).length) continue;
         for (const v of n.variants) for (const i of v.files) {
-          const f = INDEX.files[i];
-          out.push([n.id,n.name,n.ccn,v.address,f.rel,f.name,enrollmentUrl(INDEX.files,i,n.id),f.csv,
-            selected && selected !== n ? selected.dates.includes(f.rel) : "",selected?.id,buildID()]);
+          const f = INDEX.files[i], filing = identityForFile(n,i);
+          out.push([n.id,filing.name,filing.ccn,v.address,f.rel,f.name,enrollmentUrl(INDEX.files,i,n.id),f.csv,
+            selected && selected !== n ? selected.dates.includes(f.rel) : "",selected?.id,filing.kind,filing.npi,n.name,n.ccn,buildID()]);
         }
       }
       downloadCSV(out,"caregraph-address-"+id+".csv");
@@ -511,33 +599,54 @@ async function expandAddress(button,restore = false) {
     showFailure(box,"Could not load every tenant.",()=>{ button.setAttribute("aria-expanded","false"); expandAddress(button,true); });
   }
 }
+const exportLabel = kind => kind === "changes" ? "Export all events in matching comparisons" : "Export filtered CSV";
 async function exportTable() {
   const button = $("table-csv"), kind = tableKind, params = tableParams();
   button.disabled = true; button.textContent = "Preparing all results…";
+  let exporting = true;
   try {
     const rows = await filteredTable(kind,params), lines = [];
     if (kind === "agencies") {
       const seen = new Set(), keys = Object.keys(tableMeta.metrics);
       lines.push(["Enrollment ID","Name","DBA","Type","City","State","Address","CCN","NPI","Latest status","2024 Medicare paid once","2024 CCN amount (non-additive)","Attribution","2024 patients","First seen","Last seen","Network","Indicators for review","Indicators unavailable","Assessment",
-        ...keys.flatMap(k=>[tableMeta.metrics[k].label,tableMeta.metrics[k].label+" (national percentile)"]),"Build"]);
-      const records = await mapLimited(rows,n=>loadMetrics(n));
+        ...keys.flatMap(k=>[tableMeta.metrics[k].label,tableMeta.metrics[k].label+" (national percentile)"]),"Search","Match","Build"]);
+      const query = params.get("q") || "";
+      let completed = 0;
+      const progress = () => { button.textContent = `Exporting ${completed.toLocaleString()} of ${rows.length.toLocaleString()}…`; };
+      progress();
+      const records = await mapLimited(rows,async n=>{
+        const rec = await loadMetrics(n);
+        if (exporting && (++completed % 100 === 0 || completed === rows.length)) progress();
+        return rec;
+      });
       rows.forEach((n,i)=>{
         const rec = records[i];
         lines.push([n.id,n.name,n.dba,n.kind,n.city,n.state,n.address,n.ccn,n.npi,agencyStatus(n),countedPayment(n,seen),n.paid,paymentContext(n),
           n.benes_2024,n.first_seen,n.last_seen,n.group,agencyInd(n).map(indLabel).join(" | "),(rec.ind_na || []).map(indLabel).join(" | "),assessmentText(n,rec),
-          ...keys.flatMap(k=>rec.m?.[k] || ["",""]),buildID()]);
+          ...keys.flatMap(k=>rec.m?.[k] || ["",""]),query,enrollmentMatch(n,query),buildID()]);
       });
     } else if (kind === "changes") {
-      lines.push(["Enrollment ID","Agency","State","CCN","Dataset","Before","Release","Change","Party","Code","Old rows (role, share, association)","New rows (role, share, association)","Detail","Role coincides with enrollment","Comparison","Build"]);
-      for (const n of rows) for (const e of n.events) lines.push([n.id,n.name,n.state,n.ccn,e.ds,n.before,n.release,e.event,e.party,e.code,
-        JSON.stringify(e.old),JSON.stringify(e.new),e.detail,!!e.transition,homeURL(filingHash(n)),buildID()]);
+      const filter = params.get("event");
+      lines.push(["Enrollment ID","Agency","State","CCN","Dataset","Before","Release","Change","Party","Code",
+        "Old rows (role, share, association, optional code)","New rows (role, share, association, optional code)","Detail",
+        "Role coincides with enrollment","Possibly related enrollment release","Previous dataset","Continuing party codes",
+        "Before agency","Before state","Before CCN","Enrollment coverage","Reference release","Reference agency","Reference state",
+        "Reference CCN","Reference enrollment","Change filter","Event relevance","Comparison","Build"]);
+      for (const n of rows) for (const e of n.events) lines.push([n.id,n.right?.name,n.right?.state,n.right?.ccn,e.ds,n.before,n.release,e.event,e.party,e.code,
+        JSON.stringify(e.old),JSON.stringify(e.new),e.detail,!!e.transition,e.related_release,e.old_ds,(e.shared_parties || []).join(" | "),
+        n.left?.name,n.left?.state,n.left?.ccn,comparisonCoverage(n),n.reference?.date,n.reference?.name,n.reference?.state,n.reference?.ccn,
+        n.reference ? homeURL(agencyHash(n,n.reference.date)) : "",
+        filter,!filter || filter === e.event ? "Match" : "Context",homeURL(filingHash(n)),buildID()]);
     } else {
-      lines.push(["Address","Match","Ever listed","Latest","Revoked","2024 Medicare paid (overlapping sets)","Distinct paid providers","Labels","Listed together","Build"]);
-      rows.forEach(n=>lines.push([n.address,addressKind(n),n.ever,n.current,n.revoked,n.paid,n.paid_providers,n.flags.join(" | "),formatDates(n.overlap),buildID()]));
+      lines.push(["Address","Match","Ever listed","Latest","Revoked","Enrollments listed in 2024",
+        "2024 payments to providers listed here in 2024","Distinct paid providers listed in 2024",
+        "2024 payments to providers ever listed here","Distinct paid providers ever listed","Payment scope","Labels","Listed together","Build"]);
+      rows.forEach(n=>lines.push([n.address,addressKind(n),n.ever,n.current,n.revoked,n.listed_2024,n.paid,n.paid_providers,
+        n.paid_ever,n.paid_providers_ever,"Provider-wide · overlapping addresses cannot be added",n.flags.join(" | "),formatDates(n.overlap),buildID()]));
     }
-    downloadCSV(lines,"caregraph-"+kind+".csv"); button.textContent = "Export filtered CSV";
+    downloadCSV(lines,"caregraph-"+kind+".csv"); button.textContent = exportLabel(kind);
   } catch { button.textContent = "Could not export · Retry CSV"; }
-  finally { button.disabled = false; }
+  finally { exporting = false; button.disabled = false; }
 }
 function agencyTimeline(n, edges) {
   return '<ol>' + timelineEvents(n, edges, G.byId).map(e => `<li><time>${esc(e.date)}</time> · ${esc(e.label)}${sourceLink(e.url)}</li>`).join("") + '</ol>';
@@ -563,9 +672,15 @@ function timelineEvents(n, edges, byId) {
 }
 
 // Remember the result itself. Pixel offsets alone break when a table or matrix changes height.
-function rememberResult(id) {
+function rememberResult(id,anchor) {
   tableBack = location.hash || "#/agencies";
   tableOrigin = {focus:id,offset:$("tableview").scrollTop};
+  // Keep the pasted list in this history entry only, never in the shared URL.
+  if ($("batch")?.open) {
+    const box = $("batch-results");
+    tableOrigin.batch = {text:$("batch-ids").value,lookup:box.dataset.lookup || "",offset:box.scrollTop,
+      index:[...box.querySelectorAll("[data-open-agency]")].indexOf(anchor)};
+  }
   history.replaceState(tableOrigin,"",location.href);
 }
 function sortResults(key,dir) {
@@ -593,12 +708,12 @@ addEventListener("DOMContentLoaded",()=>{
     }
     const back = ev.target.closest("a[data-return]");
     if (back && !ev.ctrlKey && !ev.metaKey && !ev.shiftKey && !ev.altKey)
-      tableReturn = {hash:back.hash,focus:back.dataset.return,offset:tableOrigin?.offset || 0};
+      tableReturn = {...tableOrigin,hash:back.hash,focus:back.dataset.return};
     if (address) return expandAddress(address);
     if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey || !Object.hasOwn(TABLE_COLS,document.body.dataset.section)) return;
     const a = ev.target.closest("a");
     if (a) {
-      if (a.hash && !a.classList.contains("reset")) rememberResult(a.dataset.openAgency || a.dataset.filing || "");
+      if (a.hash && !a.classList.contains("reset")) rememberResult(a.dataset.openAgency || a.dataset.filing || "",a);
     } else if (!ev.target.closest("button,input,select") && !window.getSelection()?.toString()) {
       ev.target.closest("tr[data-agency]")?.querySelector("[data-open-agency]")?.click();
     }

@@ -121,17 +121,28 @@ function caseToggle(id,date = "") {
   announce(removing ? "Removed from agency list. Notes and separately saved evidence stay in the case." :
     ok ? "Saved to case" : "Session only · download a backup");
 }
-function evidenceDates(item) {
+function evidenceDates(item,agency,byId) {
   const q = new URLSearchParams(item.href.split("?")[1]);
   if (q.has("before")) return [q.get("before"),q.get("release")];
   const date = q.get("date") || q.get("when");
-  return date && /^\d{4}-\d\d-\d\d$/.test(date) ? [date] : [""];
+  // A separate extract is exported once, without changing an explicit filing range.
+  if (!date && item.href.startsWith("#/filing/") && q.has("release")) return [];
+  if (!date || !/^\d{4}-\d\d-\d\d$/.test(date)) return [""];
+  // A dated view may also show an earlier/later boundary for a shared CCN.
+  if (item.href.startsWith("#/compare/") && agency?.ccn) {
+    const other = byId.get(item.ids.find(id=>id !== agency.id));
+    if (other && paymentKey(agency) === paymentKey(other)) {
+      if (agency.last_seen < other.first_seen) return [date,agency.last_seen];
+      if (other.last_seen < agency.first_seen) return [date,agency.first_seen];
+    }
+  }
+  return [date];
 }
 function saveEvidence(item) {
   const existing = caseBookmarks.find(b => bookmarkKey(b) === bookmarkKey(item));
   if (!existing) caseBookmarks.push(item);
-  const dates = evidenceDates(item);
-  for (const id of item.ids) addToCase(id,dates.length === 1 ? dates[0] : "");
+  // A bookmark has its own date. Only an explicit agency selection sets export scope.
+  for (const id of item.ids) addToCase(id);
   const ok = caseSave();
   caseRefresh();
   announce(!ok ? "Session only · download a backup" : existing ? "Already saved · original citation retained" : "Evidence saved to case");
@@ -203,12 +214,12 @@ function savedCard(b,index) {
 }
 async function caseDraw() {
   const box = $("casebody"), version = ++caseDrawVersion;
-  const rows = await caseRows();
+  const [rows,index] = await Promise.all([caseRows(),caseItems.length ? loadIndex().catch(()=>null) : null]);
   if (version !== caseDrawVersion || !$("casetray").open) return;
   const editor = document.activeElement;
   const editing = box.contains(editor) && editor.matches("[data-note]");
   const expanded = new Set([...box.querySelectorAll(".private-fields[open]")].map(el=>el.closest("[data-case-item]").dataset.caseItem));
-  const control = box.contains(editor) && editor.matches("[data-case-mark],[data-case-recheck]");
+  const control = box.contains(editor) && editor.matches("[data-case-mark],[data-case-recheck],[data-case-date]");
   const activeId = (editing || control) && editor.closest("[data-case-item]").dataset.caseItem;
   const changed = rows.filter(changedSince);
   const onlyChanged = $("changed-only").checked;
@@ -222,9 +233,17 @@ async function caseDraw() {
   box.innerHTML = (rows.length || caseBookmarks.length ? "" : '<p>Save an agency, link or comparison, or import a case below.</p>') +
     visible.map(n => {
       const note = caseNotes[n.id] || {}, date = caseDates[n.id] || "";
+      const filing = date && index && identityAt(n,index.files,date), shown = filing || n;
+      const dates = [...(index?.releases || [])].reverse();
+      if (date && !dates.includes(date)) dates.unshift(date);
       return `<article class="caseitem" data-case-item="${esc(n.id)}" data-revision="${esc(n.revision)}">
-        <a class="item-title" data-case-open href="${esc(agencyHash(n,date))}">${esc(titleOf(n))}</a>
-        <small>${esc([n.id,n.state,n.ccn && "CCN " + n.ccn,date || "All releases"].filter(Boolean).join(" · "))}</small>
+        <a class="item-title" data-case-open href="${esc(agencyHash(n,date))}">${esc(titleOf(shown))}</a>
+        <small>${esc([n.id,shown.state,shown.ccn && "CCN " + shown.ccn,date && filing ? date : "Latest filing"].filter(Boolean).join(" · "))}</small>
+        ${date && index && !n.missing && !filing ? `<small>${esc(releaseStatus(n,date))} · showing latest identifiers</small>` : ""}
+        ${filing && filing !== n ? `<small>Latest filing · ${esc(titleOf(n))} · CCN ${esc(n.ccn || "unavailable")}</small>` : ""}
+        ${!index ? '<p role="alert">Filing dates unavailable. <button data-case-retry>Retry</button></p>' :
+          `<label>Export range <select data-case-date aria-label="Export range for ${esc(n.id)}">
+          <option value="">All releases</option>${dates.map(d=>`<option${date === d ? " selected" : ""}>${esc(d)}</option>`).join("")}</select></label>`}
         ${n.missing ? '<p role="alert">Enrollment unavailable in this build or download failed. <button data-case-retry>Retry</button></p>' : ""}
         <div class="actions"><select data-case-mark aria-label="Review mark for ${esc(n.id)}">${Object.entries(MARKS).map(([k,v])=>`<option value="${k}"${note.mark === k ? " selected" : ""}${n.missing && k === "reviewed" ? " disabled" : ""}>${v}</option>`).join("")}</select>
         ${(note.last || note.mark === "reviewed") && !n.missing ? `<button data-case-recheck aria-label="Mark rechecked for ${esc(n.id)}">Mark rechecked</button>` : ""}
@@ -247,7 +266,8 @@ async function caseDraw() {
       target.setSelectionRange(editor.selectionStart,editor.selectionEnd);
     } else if (ids.has(id)) {
       const recheck = editor.matches("[data-case-recheck]") && article.querySelector("[data-case-recheck]");
-      (recheck || article.querySelector("[data-case-mark]")).focus({preventScroll:true});
+      const date = editor.matches("[data-case-date]") && article.querySelector("[data-case-date]");
+      (date || recheck || article.querySelector("[data-case-mark]")).focus({preventScroll:true});
     }
   }
 }
@@ -263,17 +283,21 @@ async function mapLimited(items,fn,limit = 6) {
   let index = 0;
   const results = [];
   await Promise.all(Array.from({length:Math.min(items.length,limit)},async () => {
-    while (index < items.length) { const i = index++; results[i] = await fn(items[i],i); }
+    while (index < items.length) {
+      const i = index++;
+      try { results[i] = await fn(items[i],i); }
+      catch (error) { index = items.length; throw error; }
+    }
   }));
   return results;
 }
 function downloadCSV(lines,name) { downloadFile("\ufeff" + csvRows(lines),"text/csv;charset=utf-8",name); }
 async function caseCSV() {
   const recs = await caseRecords(), seen = new Set();
-  const lines = [["Enrollment ID","Name","DBA","Type","City","State","CCN","NPI","Selected filing","Filing name","Filing CCN","Filing NPI","Listing","Latest status","2024 Medicare paid once","2024 CCN amount (non-additive)","Attribution","2024 patients","Network","Links and observed releases","Metrics and national percentiles","Triggered","Not assessed","File gaps","Citation","Build","Caveat"]];
+  const lines = [["Enrollment ID","Latest name","Latest DBA","Latest type","Latest city","Latest state","Latest CCN","Latest NPI","Selected filing","Filing name","Filing CCN","Filing NPI","Filing type","Listing","Latest status","2024 Medicare paid once","2024 CCN amount (non-additive)","Attribution","2024 patients","Network","Links and observed releases","Metrics and national percentiles","Triggered","Not assessed","File gaps","Citation","Build","Caveat"]];
   for (const c of recs) {
     const n = c.agency;
-    lines.push([n.id,n.name,n.dba,n.kind,n.city,n.state,n.ccn,n.npi,c.date || "All",c.identity?.name,c.identity?.ccn,c.identity?.npi,releaseStatus(n,c.date),agencyStatus(n),
+    lines.push([n.id,n.name,n.dba,n.kind,n.city,n.state,n.ccn,n.npi,c.date || "All",c.identity?.name,c.identity?.ccn,c.identity?.npi,c.identity?.kind,releaseStatus(n,c.date),agencyStatus(n),
       countedPayment(n,seen),n.paid,paymentContext(n),n.benes_2024,n.group,
       c.links.map(e => e.party.name + " · " + e.recs.map(r => rowLabel(r) + " [" + formatDates(rowDates(r,INDEX.files)) + "]").join(", ")).join(" | "),
       c.metrics.map(m => `${m.label} ${m.value} (${m.pct == null ? "percentile unavailable" : "p"+m.pct})`).join(" | "),c.indicators.map(i=>i.label).join(" | "),
@@ -285,25 +309,49 @@ async function caseCSV() {
 // release. The evidence JSON and print view also retain the original citations across builds.
 async function caseSources() {
   const saved = [...caseBookmarks], dates = {...caseDates}, records = await caseRows();
-  const keys = ["enrollment","agency","kind","ccn","npi","party","party_name","dataset","file","release","role","code","percentage","association","address","strength","observed","filter","query","csv","dataset_page","retrieved","build","link","coverage"];
+  const keys = ["enrollment","agency","kind","ccn","npi","party","party_name","dataset","file","release","role","code","percentage","association","address","strength","observed","filter","query","csv","dataset_page","retrieved","build","link","coverage",
+    "reference_release","reference_kind","reference_agency","reference_npi","reference_ccn","reference_query",
+    "revocation_effective","revocation_reason","revocation_bar","party_code_system","grouped_company","csv_rows","csv_row_numbering"];
   const rows = [keys];
+  const byId = new Map(records.map(n=>[n.id,n]));
   const evidence = await mapLimited(records,async n => {
     if (n.missing) throw new Error("Missing enrollment");
     const chosen = new Set([dates[n.id] || ""]);
     for (const b of saved.filter(b => b.ids.includes(n.id))) {
-      for (const date of evidenceDates(b)) chosen.add(date);
+      for (const date of evidenceDates(b,n,byId)) chosen.add(date);
     }
     const selected = chosen.has("") ? [""] : [...chosen];
     return Promise.all(selected.map(date=>agencyEvidence(n,date)));
   });
+  const extracts = new Set();
   for (const c of evidence.flat()) {
     const sources = sourceRows(c,true);
     for (const i of c.agency.ef || []) if (!c.date || INDEX.files[i].rel === c.date)
       sources.push(sourceData(c.agency,null,null,i));
-    if (c.agency.rev_date && !c.date) sources.push(sourceData(c.agency,null,null,INDEX.ext.rev));
+    // A separate revocation extract must never hide an empty selected release.
+    if (!sources.length && c.date) {
+      const expected = [fileKind(c.agency),fileKind(c.agency,true)];
+      INDEX.files.forEach((f,i)=>{
+        if (f.rel !== c.date || !expected.includes(f.ds)) return;
+        const s = sourceData(c.agency,null,null,i);
+        s.observed = "";
+        s.coverage = ["No observed rows",s.coverage,...c.filesMissing.map(ds=>"No file · " + ds)].filter(Boolean).join(" | ");
+        sources.push(s);
+      });
+      if (!sources.length) sources.push({enrollment:c.agency.id,release:c.date,build:buildID(),coverage:"No file for this date"});
+    }
+    if (c.agency.status === "revoked" && !extracts.has(c.agency.id)) {
+      sources.push(sourceData(c.agency,null,null,INDEX.ext.rev));
+      extracts.add(c.agency.id);
+    }
     if (!sources.length) sources.push({enrollment:c.agency.id,release:c.date,build:buildID(),coverage:"No observed rows"});
     for (const s of sources) {
-      s.coverage = [s.coverage,...c.filesMissing.map(ds=>"No file · " + ds)].filter(Boolean).join(" | ");
+      if (!s.coverage) s.coverage = c.filesMissing.map(ds=>"No file · " + ds).join(" | ");
+      if (s.party) s.party_code_system = "CareGraph";
+      if (s.csv_rows) {
+        s.grouped_company = "Yes";
+        s.csv_row_numbering = "Original file · first record after header is 1";
+      }
       rows.push(keys.map(k=>s[k]));
     }
   }
@@ -453,7 +501,7 @@ addEventListener("DOMContentLoaded", () => {
     <label><input id="changed-only" type="checkbox"> Changed since I last checked (<span id="changed-count">0</span>)</label>
     <details class="caseactions"><summary>Share evidence</summary>
       <p>Exports the whole case. Excludes private notes, marks and review history. ${PRIVATE_VIEW ? "Includes real names." : "People appear as public codes."}</p>
-      <p>Agency CSV includes dated links, metrics and indicators. Source CSV lists one row per filing and release for case enrollments, including saved comparison dates. Print includes timelines and saved citations.</p>
+      <p>Agency CSV uses each enrollment’s export range. Source CSV also includes saved evidence dates and separate revocation extracts. Print includes timelines and saved citations.</p>
       <div class="actions"><button data-public-export id="casecsv">Agency CSV</button><button data-public-export id="casesources">Source CSV</button>
       <button data-public-export id="caseprint">Print / PDF</button></div>
       <p>Open in CareGraph with the enrollment IDs, dates, saved evidence and original citations.</p>
@@ -508,7 +556,14 @@ addEventListener("DOMContentLoaded", () => {
   $("casebody").addEventListener("input",ev => {
     const item = ev.target.closest("[data-case-item]");
     if (!item) return;
-    const id = item.dataset.caseItem, note = caseNotes[id] ||= {};
+    const id = item.dataset.caseItem;
+    if (ev.target.matches("[data-case-date]")) {
+      caseDates[id] = ev.target.value;
+      caseSave();
+      caseDraw();
+      return;
+    }
+    const note = caseNotes[id] ||= {};
     if (ev.target.matches("[data-case-mark]")) {
       note.mark = ev.target.value;
       // Only the first Reviewed selection records a check. Later mark changes

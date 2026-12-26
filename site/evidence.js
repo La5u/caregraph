@@ -47,6 +47,9 @@ function totalsText({paid,paid_providers}) {
 function fileKind(n, owner = false) {
   return (n.kind === "hha" ? "HHA" : "Hospice") + (owner ? " All Owners" : " Enrollments");
 }
+function filingType(f) {
+  return f.ds.startsWith("HHA ") ? "hha" : f.ds.startsWith("Hospice ") ? "hospice" : "";
+}
 function nearestFile(ds, date) {
   return INDEX.files.filter(f => f.ds === ds).sort((a,b) =>
     Math.abs(Date.parse(a.rel)-Date.parse(date)) - Math.abs(Date.parse(b.rel)-Date.parse(date)))[0];
@@ -56,9 +59,11 @@ function releaseStatus(n, date) {
   if ((n.ef || []).some(i => INDEX.files[i].rel === date)) return "Listed on " + date;
   return INDEX.files.some(f => f.ds === fileKind(n) && f.rel === date) ? "Not listed on " + date : "No enrollment file on " + date;
 }
-function missingFiles(n, date) {
+function missingFiles(n, date, links = []) {
   if (!date) return [];
-  return [fileKind(n),fileKind(n,true)].filter(ds => !INDEX.files.some(f => f.ds === ds && f.rel === date));
+  const ownerFile = links.flatMap(e=>e.fs).map(i=>INDEX.files[i]).find(f=>f.ds.endsWith(" All Owners"));
+  const type = identityAt(n,INDEX.files,date) || (ownerFile ? {kind:filingType(ownerFile)} : n);
+  return [fileKind(type),fileKind(type,true)].filter(ds => !INDEX.files.some(f => f.ds === ds && f.rel === date));
 }
 function paymentContext(n) {
   if (!historyOnly(n)) return "";
@@ -81,12 +86,11 @@ async function agencyEvidence(row, date = "") {
   const [d] = await Promise.all([loadRecords(gid), loadIndex()]);
   if (!d.byId[row.id] || date && !INDEX.releases.includes(date)) throw new Error("Enrollment or release unavailable");
   const agency = {...d.byId[row.id], ...row};
-  const all = d.edges.filter(e => e.to === row.id);
-  const links = all.map(e => projectEdge(e, INDEX.files, date)).filter(Boolean)
-    .map(e => ({...e, party:d.byId[e.from]}));
+  const all = d.edges.filter(e => e.to === row.id).map(e => ({...e,party:d.byId[e.from]}));
+  const links = all.map(e => projectEdge(e, INDEX.files, date)).filter(Boolean);
   const timeline = date ? links.flatMap(e => e.recs.map(r => ({date,label:rowLabel(r) + " · " + e.party.name,
     url:recordUrl(INDEX.files,r.f[0],e)}))) : timelineEvents(agency,links,d.byId);
-  return {agency,identity:identityAt(agency,INDEX.files,date),links,timeline,date,gid,all,filesMissing:missingFiles(agency,date)};
+  return {agency,identity:identityAt(agency,INDEX.files,date),links,timeline,date,gid,all,filesMissing:missingFiles(agency,date,links)};
 }
 async function caseRecord(row, date = "") {
   const [c,rec] = await Promise.all([agencyEvidence(row,date),loadMetrics(row)]);
@@ -103,38 +107,62 @@ function rowLabel(r) {
 function rowIdentity(r) {
   return JSON.stringify([r.code || "",r.role || "",r.pct ?? "",r.assoc || "",r.addr || ""]);
 }
+function locator(r,i) {
+  return r?.csv_rows?.[i]?.join(", ") || "";
+}
+function locatorText(rows) {
+  return rows ? "Grouped company · original CSV data row" + (rows.includes(",") ? "s " : " ") + rows + " (header excluded)" : "";
+}
 function sourceData(n, e, r, i) {
-  const f = INDEX.files[i], party = e ? publicId(e.from) : "";
-  const filter = f.ds.includes("Revoked") ? {ENRLMT_ID:n.id} :
+  const f = INDEX.files[i], party = e ? publicId(e.from) : "", rev = f.ds.includes("Revoked");
+  const filter = rev ? {ENRLMT_ID:n.id} :
     f.ds.includes("Utilization") ? {PRVDR_ID:n.ccn,SMRY_CTGRY:"PROVIDER"} : {"ENROLLMENT ID":n.id};
-  const filing = identityAt(n,INDEX.files,f.rel);
-  return {enrollment:n.id,kind:filing?.kind || n.kind,ccn:filing?.ccn || "",npi:filing?.npi || "",
-    agency:filing?.name || "",party,party_name:e?.party?.name || "",
+  // Keep the exact filing columns empty if CMS did not publish a matching row.
+  const kind = filingType(f);
+  const filing = (n.ef || []).includes(i) ? identityForFile(n,i) : rev ? null : identityAt(n,INDEX.files,f.rel,kind);
+  const ref = filing ? null : latestFile(INDEX.files,n.ef);
+  const reference = ref == null ? null : identityForFile(n,ref);
+  const enrollmentDS = fileKind(kind ? {kind} : n);
+  const coverage = filing ? "" : rev ? "Separate revocation extract · no enrollment identity joined" :
+    (INDEX.files.some(file=>file.ds === enrollmentDS && file.rel === f.rel) ?
+      "No matching enrollment row" : "No enrollment file") + " on " + f.rel + " · " + enrollmentDS;
+  return {enrollment:n.id,kind:filing?.kind || kind,ccn:filing?.ccn || "",npi:filing?.npi || "",
+    agency:filing?.name || "",party,party_name:e?.party?.name || "",csv_rows:locator(r,i),
     dataset:f.ds,file:f.name || "",release:f.rel,role:r?.role || "",code:r?.code || "",percentage:r?.pct ?? "",
     association:r?.assoc || "",address:r?.addr || "",strength:e ? strengthText(e,r) : "",
-    observed:r ? formatDates(rowDates(r,INDEX.files)) : f.rel,
+    observed:r ? formatDates(rowDates(r,INDEX.files)) : f.rel,coverage,
+    reference_release:INDEX.files[ref]?.rel || "",reference_kind:reference?.kind || "",
+    reference_agency:reference?.name || "",reference_npi:reference?.npi || "",reference_ccn:reference?.ccn || "",
+    reference_query:reference ? enrollmentUrl(INDEX.files,ref,n.id) : "",
+    revocation_effective:rev ? n.rev_date : "",revocation_reason:rev ? n.rev_reason : "",revocation_bar:rev ? n.rev_bar : "",
     filter:JSON.stringify(filter),query:apiUrl(f,filter),csv:f.csv,dataset_page:f.page,
     retrieved:retrieved(),build:buildID(),link:homeURL(agencyHash(n,INDEX.releases.includes(f.rel) ? f.rel : "",party,r ? rowIdentity(r) : ""))};
 }
 function citation(s) {
-  return [s.dataset,s.file,s.release,"enrollment " + s.enrollment,s.agency,s.ccn && "CCN " + s.ccn,s.npi && "NPI " + s.npi,s.party && "party " + s.party,
+  const reference = s.reference_release && ["Separate enrollment reference",s.reference_release,s.reference_agency,
+    s.reference_ccn && "CCN " + s.reference_ccn,s.reference_npi && "NPI " + s.reference_npi,s.reference_query].filter(Boolean).join(" · ");
+  return [s.dataset,s.file,s.release,"enrollment " + s.enrollment,s.agency,s.ccn && "CCN " + s.ccn,s.npi && "NPI " + s.npi,
+    s.coverage,reference,s.party && "CareGraph party code " + s.party,s.party_name,locatorText(s.csv_rows),
     s.role,s.code && "code " + s.code,s.percentage !== "" && s.percentage + "%",s.association && "association " + s.association,
+    s.revocation_effective && "Revocation effective " + s.revocation_effective,s.revocation_reason,s.revocation_bar,
     s.address,s.strength,"CMS filter " + s.filter,"retrieved " + s.retrieved,"CareGraph " + s.build,s.query,s.csv,s.link].filter(Boolean).join(" · ");
 }
 function agencyCitations(c) {
   const n = c.agency;
   const i = latestFile(INDEX.files,(n.ef || []).filter(i => !c.date || INDEX.files[i].rel === c.date));
-  if (i != null) return [citation(sourceData(n,null,null,i))];
   const e = c.links[0], r = e?.recs[0];
-  return r ? [citation(sourceData(n,e,r,latestFile(INDEX.files,r.f)))] :
-    [`${n.id} · ${releaseStatus(n,c.date)} · CareGraph ${buildID()} · ${homeURL(agencyHash(n,c.date))}`];
+  const proof = [i != null ? citation(sourceData(n,null,null,i)) :
+    r ? citation(sourceData(n,e,r,latestFile(INDEX.files,r.f))) :
+    `${n.id} · ${releaseStatus(n,c.date)} · CareGraph ${buildID()} · ${homeURL(agencyHash(n,c.date))}`];
+  if (n.status === "revoked") proof.push(citation(sourceData(n,null,null,INDEX.ext.rev)));
+  return proof;
 }
 function strengthText(e,r = null) {
-  if (e.party?.building) return "Building only · suites may differ";
-  if (e.party?.weak_reason) return "Weak · " + e.party.weak_reason;
-  if (["officer","manager","other"].includes(r ? roleCategory(r) : e.cat)) return "Secondary role";
-  if (e.weak) return "Does not join a network";
-  return e.cat === "address" ? "Shared practice address" : "Qualifying ownership or control";
+  const cat = r ? roleCategory(r) : e.cat;
+  const role = cat === "address" ? e.party?.building ? "Building only · suites may differ" : "Practice address" :
+    ["owner","control"].includes(cat) ? "Qualifying ownership or control" : "Secondary role";
+  if (e.party?.weak_reason) return role + " · Excluded from network · " + e.party.weak_reason;
+  return e.weak ? role + " · Does not join a network" : role;
 }
 function sourceRows(c,byFile = false) {
   return c.links.flatMap(e => e.recs.flatMap(r => {
@@ -157,6 +185,7 @@ function sourceControls(n,e,r) {
     building:!!e.party?.building,weak_reason:e.party?.weak_reason},r};
   return `<div class="source-row" data-source-row="${esc(JSON.stringify(raw))}">
     <b>${esc(rowLabel(r))}</b>
+    ${r.csv_rows ? `<small>CareGraph party code ${esc(publicId(e.from))} · <span data-locator>${esc(locatorText(locator(r,fs[0])))}</span></small>` : ""}
     <div class="actions"><select aria-label="Source release">${fs.map(i => tableOption(i, INDEX.files[i].rel)).join("")}</select>
     <span data-file-links>${fileLinks(n.id,fs[0])}</span><button data-source-copy>Copy citation</button>
     <button data-source-save>Save row</button></div></div>`;
@@ -172,8 +201,10 @@ function recordList(n,e) {
 document.addEventListener("change", ev => {
   const box = ev.target.closest?.("[data-source-row]");
   if (!box) return;
-  const {id} = JSON.parse(box.dataset.sourceRow);
+  const {id,r} = JSON.parse(box.dataset.sourceRow);
   box.querySelector("[data-file-links]").innerHTML = fileLinks(id,+ev.target.value);
+  const label = box.querySelector("[data-locator]");
+  if (label) label.textContent = locatorText(locator(r,+ev.target.value));
 });
 document.addEventListener("click", ev => {
   const target = ev.target.closest?.("[data-source-copy],[data-source-save],[data-copy],[data-save-evidence]");

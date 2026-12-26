@@ -158,6 +158,14 @@ assert.equal(edgeInRelease(released, releaseFiles, "2025-01-01"), false);
   const groups = groupChanges([e,{...e,transition:true,event:"Owner/control added"},{...e,id:"O2"},{...e,before:"Feb"}]);
   assert.equal(groups.length,3); assert.equal(groups[0].events.length,2);
   assert.equal(groups[0].transition,true); assert.equal(groups[1].transition,false);
+  const [offset,series] = groupChanges([
+    {...e,event:"Owner/control added",related_release:"Apr 21"},
+    {...e,id:"O2",event:"Provider file series changed",old_ds:"HHA Enrollments"}]);
+  assert.equal(offset.transition,false); assert.equal(offset.related_release,"Apr 21"); assert.equal(offset.series,false);
+  assert.equal(series.transition,false); assert.equal(series.related_release,""); assert.equal(series.series,true);
+  const switched = {...old,kind:"hospice",prior:[{kind:"hha",ccn:"000007",f:[0]}]};
+  assert.equal(identityAt(switched,files,"2023","hha").ccn,"000007");
+  assert.equal(identityAt(switched,files,"2023","hospice"),null);
 }
 assert.equal(compareTableValues("100", "9"), 91);
 assert.ok(compareTableValues(null, 9, true) > 0);

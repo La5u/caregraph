@@ -116,7 +116,7 @@ for (key, eid), link in graph["links"].items():
     raw = {"id": nid, "kind": {"I": "person", "O": "org", "A": "address"}[graph["ntype"][key]],
            "name": graph["names"][key], "group": gid_, "n_enrollments": len(graph["per"][key]), "n_here": 1,
            "building": graph["bldg"].get(key), "virtual": key in graph["virt_addr"],
-           "weak": key in graph["weak"], "weak_reason": graph["weak_reason"].get(key),
+           "weak": key in graph["weak_reason"], "weak_reason": graph["weak_reason"].get(key),
            "multitenant": graph["MULTITENANT"].get(key[1:]) if key[0] == "a" else None}
     # Existing shared nodes already have all their edges; these are the previously omitted nodes.
     nodes[gid_].append(pick(raw, OTHER_KEEP)); known[gid_].add(nid)
@@ -257,6 +257,8 @@ for gid_, ns in nodes.items():
             n["prior"] = row["prior"]
         row["revision"] = helpers["evidence_revision"](
             n, by_eid[n["id"]], files, calendars, helpers["metric_record"](indicators, row))
+# Row numbers aid source lookup but are not changes to a reviewed fact.
+runpy.run_path(str(root / "scripts" / "company_rows.py"))["attach_company_rows"](root, graph, edges, files)
 catalog = helpers["make_catalog"](graph, files, group_of, indicators, None if PRIVATE else tokens)
 for row in catalog["agencies"]:
     catalog["u/" + row["id"]] = row
@@ -267,6 +269,7 @@ del indicators
 if not PRIVATE:
     del secret, tokens, public_names, name_index, individual_ids, org_names, individual_orgs, private_keys
 
+limits = {"o": graph["GENERIC_ORG"], "p": graph["GENERIC_ENROLLMENTS"]}
 del data, graph, group_of, known
 gc.collect()
 
@@ -381,7 +384,7 @@ assert len(releases) <= 31, "Extend the browser release bitset for longer calend
 def mask(indexes):
     return sum({release_bit[files[i]["rel"]] for i in indexes})
 
-pseen, pstrong = [], []
+pseen, pstrong, pqualifying = [], [], []
 for i, ns in nodes.items():
     place(ns, edges[i], cores[i][0], xys[i])
     records = []
@@ -391,8 +394,9 @@ for i, ns in nodes.items():
         # Exact release membership remains available without downloading source records.
         e["fs"] = sorted({f for r in recs for f in r["f"]})
         pseen.append(mask(e["fs"]))
-        pstrong.append(0 if e.get("weak") else mask(
-            f for r in recs if r.get("addr") or r.get("code") in ("34", "35", "38", "43") for f in r["f"]))
+        # Report the filed roles even when network rules exclude a large chain.
+        pqualifying.append(mask(f for r in recs if r.get("code") in ("34", "35", "38", "43") for f in r["f"]))
+        pstrong.append(0 if e.get("weak") else pseen[-1] if e["cat"] == "address" else pqualifying[-1])
     write_json(payload / "g" / f"{i}.json", {"nodes": ns, "edges": edges[i]})
     write_json(payload / "r" / f"{i}.json", records)
 for grp in groups:
@@ -433,7 +437,8 @@ for gid_, ns in nodes.items():
         pweak.append("1" if e.get("weak") else "0")
 write_json(payload / "path-names.json", {"ids": list(pkey), "names": pnames, "sub": psub, "kinds": "".join(pkinds), "search": psearch})
 write_json(payload / "path-edges.json", {"edges": pedges, "cat": "".join(pcat), "weak": "".join(pweak),
-                                        "seen": pseen, "strong": pstrong, "releases": releases})
+                                        "seen": pseen, "strong": pstrong, "qualifying": pqualifying,
+                                        "releases": releases, "limits": limits})
 write_json(payload / "index.json", {"groups": index, "releases": releases, "sources": sources, "files": files, "ext": ext})
 for (folder, bucket), values in shards.items():
     (payload / folder / (bucket + ".json")).write_text(json.dumps(values, default=str, separators=(",", ":")))

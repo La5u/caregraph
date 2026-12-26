@@ -214,12 +214,14 @@ function countedPayment(n, seen) {
 function historyOnly(n) {
   return !!n.shared_ccn || n.first_seen > "2024-12-31" || !!n.prior?.some(r=>r.ccn !== n.ccn || r.kind !== n.kind);
 }
-function identityAt(n, files, date) {
-  if (!date) return n;
-  const file = (n.ef || []).find(i=>files[i]?.rel === date);
-  if (file == null) return null;
-  const prior = n.prior?.find(r=>r.f.includes(file));
+function identityForFile(n, file) {
+  const prior = n.prior?.find(r => r.f.includes(file));
   return prior ? {...n,...prior} : n;
+}
+function identityAt(n, files, date, kind = "") {
+  if (!date) return n;
+  const file = (n.ef || []).find(i => files[i]?.rel === date && (!kind || identityForFile(n,i).kind === kind));
+  return file == null ? null : identityForFile(n,file);
 }
 function publicId(id) { return String(id).split("@")[0]; }
 function groupFor(n) { return n.group ?? "solo-" + n.id; }
@@ -253,7 +255,9 @@ function groupChanges(events) {
     groups.get(key).events.push(e);
   }
   return [...groups.values()].map(g => ({...g, event:[...new Set(g.events.map(e => e.event))].join(" · "),
-    detail:g.events.map(e => e.detail).join(" · "), transition:g.events.some(e => e.transition)}));
+    detail:g.events.map(e => e.detail).join(" · "), transition:g.events.some(e => e.transition),
+    related_release:g.events.find(e => e.related_release)?.related_release || "",
+    series:g.events.some(e => e.old_ds)}));
 }
 
 // Positions for neighbours gathered around a centre in non-touching rings (ported from the sibling viewer).
@@ -300,7 +304,7 @@ function nodeMarkdown(d) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = {identityAt, datedPath, roleCategory, projectEdge, paymentKey, paymentSummary, countedPayment, historyOnly,
+  module.exports = {identityForFile, identityAt, datedPath, roleCategory, projectEdge, paymentKey, paymentSummary, countedPayment, historyOnly,
     publicId, groupFor, rowDates, linkDates, sharedDates, enrollmentMatch, groupChanges, defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
     datasetUrl, latestFile, latestRecord, separateDots, buildAdjacency, shortestPath, matchNames, compareTableValues, csvRows, edgeInRelease, timelineDateKey, ringPositions, nodeMarkdown};
 }

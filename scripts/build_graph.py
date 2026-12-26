@@ -406,6 +406,8 @@ for n, es in per.items():
             if seen[a] & seen[b]:
                 joins |= {(n, a), (n, b)}
                 parent[find(a)] = find(b)
+    if not any((n, e) in joins for e in es):
+        weak_reason[n] = "tenants never listed together in the same release"
 members = defaultdict(set)
 for e in enr: members[find(e)].add(e)
 keep = {g: es for g, es in members.items() if len(es) > 1 and any(enr[e]["kind"] == "hospice" for e in es)}

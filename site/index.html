@@ -28,9 +28,7 @@
   #controls input[type=text], #controls select { width: 100%; box-sizing: border-box; font: inherit; padding: 4px 6px; border: 1px solid #ccc; border-radius: 4px; background: #fff; }
   .row { display: flex; gap: 6px; } .row > * { flex: 1; min-width: 0; }
   .checks { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 12px; color: #444; }
-  #connection summary { cursor: pointer; font-size: 12px; color: #444; }
-  #connection[open] { padding: 6px; background: #f6f6f6; border-radius: 4px; }
-  #connection label { font-size: 12px; }
+  #connection { display: inline-block; font-size: 13px; margin-top: 4px; }
   .legend { padding: 6px 12px; border-top: 1px solid #eee; border-bottom: 1px solid #ddd; font-size: 12px; display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; align-items: baseline; }
   .legend .k { color: #888; font-size: 11px; }
   .lg { display: inline-block; margin-right: 7px; padding: 0 3px; border-radius: 3px; cursor: pointer; white-space: nowrap; user-select: none; }
@@ -69,9 +67,6 @@
   small.src { color: #888; }
   a.jump { color: #2a5db0; cursor: pointer; text-decoration: none; } a.jump:hover { text-decoration: underline; }
   .linked { margin: 6px 0; }
-  .matches { max-height: 180px; overflow-y: auto; }
-  .matches button, .pathstep { display: block; width: 100%; text-align: left; font: inherit; padding: 4px; margin: 2px 0; border: 1px solid #ddd; background: #fff; cursor: pointer; }
-  .matches button:hover, .pathstep:hover { background: #eef4ff; }
   #legendwrap > summary { cursor: pointer; font-size: 12px; color: #444; padding: 4px 12px; border-top: 1px solid #eee; }
   #legendwrap:not([open]) > summary { border-bottom: 1px solid #ddd; }
   #legendwrap .legend { border-top: 0; }
@@ -172,17 +167,7 @@
       <label><input type="checkbox" id="dangling"> Show one-link people</label><br>
       <label><input type="checkbox" id="officers"> Show officers and managers</label>
     </details>
-    <details id="connection"><summary>Find a connection between two names</summary>
-      <label for="pathfrom">From</label><input type="text" id="pathfrom" autocomplete="off" aria-controls="frommatches">
-      <div id="frommatches" class="matches" aria-live="polite"></div>
-      <label for="pathto">To</label><input type="text" id="pathto" autocomplete="off" aria-controls="tomatches">
-      <div id="tomatches" class="matches" aria-live="polite"></div>
-      <div class="note">Type at least 3 characters, then pick a name (Enter picks a unique match).</div>
-      <label>Dates <select id="pathwhen"><option value="together">Listed together</option><option value="any">Any time</option></select></label>
-      <label><input type="checkbox" id="pathstrong" checked> Only qualifying ownership, control or address links</label><br>
-      <button id="pathfind">Find</button>
-      <div class="note">Listed together requires a common release on every step. Any time may connect unrelated periods.</div>
-    </details>
+    <a id="connection" href="#/path">Find a connection</a>
   </div>
   <details id="legendwrap"><summary>Legend</summary>
   <div class="legend" id="legend">
@@ -277,7 +262,6 @@ let indexPromise;
 function loadIndex() {
   if (!indexPromise) indexPromise = dataFile("index").then(d => {
     INDEX = d; LATEST = d.releases.at(-1);
-    for (const date of [...d.releases].reverse()) $("pathwhen").add(new Option(date,date));
     [...new Set(d.groups.flatMap(g => g.states))].sort().forEach(s => $("state").add(new Option(s, s)));
     $("srcs").title = (d.sources || []).join("\n");
     $("rel").max = d.releases.length - 1; $("rel").value = d.releases.length - 1; $("relname").textContent = LATEST;
@@ -443,15 +427,13 @@ function legendCounts() {
 }
 let INDEX, LATEST, network, current, G = null, animate = false;
 const cache = Object.create(null);
-let pathsPromise, pathEdgesPromise, pathsData, pathResult = null;
+let pathsPromise, pathEdgesPromise;
 const pathAdj = {}, pathKinds = {h: "hospice", H: "HHA", p: "person", o: "org", a: "address"};
 const pathCats = {o: "owner", c: "control", f: "officer/director", m: "manager", a: "address", x: "other",
   s: "same name, different CMS ID (unconfirmed)"};
-const pathInputs = {pathfrom: {list: "frommatches", node: null, matches: [], version: 0},
-  pathto: {list: "tomatches", node: null, matches: [], version: 0}};
 
 function loadPaths(edges = false) {
-  if (!pathsPromise) pathsPromise = dataFile("path-names").then(p => pathsData = p)
+  if (!pathsPromise) pathsPromise = dataFile("path-names")
     .catch(e => { pathsPromise = null; throw e; });
   if (!edges) return pathsPromise;
   if (!pathEdgesPromise) pathEdgesPromise = pathsPromise.then(async p => {
@@ -461,57 +443,6 @@ function loadPaths(edges = false) {
   }).catch(e => { pathEdgesPromise = null; throw e; });
   return pathEdgesPromise;
 }
-function pickPathName(id, node) {
-  const state = pathInputs[id];
-  state.node = node; state.matches = []; state.version++;
-  $(id).value = pathsData.names[node]; $(state.list).textContent = "";
-}
-async function suggestPathNames(id) {
-  const state = pathInputs[id], version = ++state.version, query = $(id).value;
-  state.node = null; state.matches = []; $(state.list).textContent = "";
-  if (!query.trim()) return;
-  if (query.trim().length < 3) return;
-  $(state.list).textContent = "Loading…";
-  try {
-    const p = await loadPaths();
-    if (version !== state.version) return;
-    state.matches = matchNames(p, query, 12);
-    $(state.list).innerHTML = state.matches.map(n => {
-      const group = p.sub[n] || "";
-      const detail = [p.ids[n],p.search[n].replace(p.names[n].toUpperCase(), "").trim()].join(" · ");
-      return `<button type="button" data-match="${n}"><b>${esc(p.names[n])}</b> · ${esc(pathKinds[p.kinds[n]])} · ${esc(group)}<br><small>${esc(detail)}</small></button>`;
-    }).join("") || "No names match.";
-  } catch {
-    if (version === state.version) $(state.list).textContent = "Could not load connection data. Type again to retry.";
-  }
-}
-for (const [id, state] of Object.entries(pathInputs)) {
-  $(id).oninput = () => suggestPathNames(id);
-  $(state.list).onclick = ev => { const b = ev.target.closest("[data-match]"); if (b) pickPathName(id, +b.dataset.match); };
-  $(id).onkeydown = ev => {
-    if (ev.key === "Enter" && state.matches.length === 1) { ev.preventDefault(); pickPathName(id, state.matches[0]); }
-  };
-}
-$("pathfind").onclick = async () => {
-  const version = routeVersion;
-  $("pathfind").disabled = true;
-  try {
-    const p = await loadPaths(), nodes = [];
-    if (version !== routeVersion) return;
-    for (const [id,state] of Object.entries(pathInputs)) {
-      if (state.node == null) {
-        const matches = matchNames(p,$(id).value);
-        if (matches.length === 1) pickPathName(id,matches[0]);
-      }
-      if (state.node == null) { $(state.list).textContent = "Pick a name from the suggestions."; return; }
-      nodes.push(state.node);
-    }
-    if (nodes[0] === nodes[1]) { $("tomatches").textContent = "Choose two different records."; return; }
-    const when = $("pathwhen").value;
-    location.hash = pathHash(p.ids[nodes[0]],p.ids[nodes[1]],when,$("pathstrong").checked);
-  } catch { $("tomatches").textContent = "Could not load names. Click Find to retry."; }
-  finally { $("pathfind").disabled = false; }
-};
 
 async function loadGroup(id) {
   if (!cache[id]) {
@@ -663,7 +594,12 @@ function filterGraph() {
   $("hiddencount").textContent = hidden ? `${hidden} nodes hidden · see Advanced or agency panels` : "";
   network.refresh(); applyDim(); legendCounts();
 }
+function connectionLink(id = "", date = graphDate()) {
+  $("connection").href = pathHash(publicId(id),"",date || "together");
+  $("connection").textContent = id ? "Find a connection from this record" : "Find a connection";
+}
 function select(node = null, edge = null) {
+  connectionLink(node?.id || edge?.to);
   for (const n of network.nodes) n.highlighted = n === node;
   for (const e of network.edges) e.highlighted = e === edge;
   network.refresh();
@@ -858,7 +794,7 @@ function setGraphDate(date) {
   $("rel").value = String(date ? INDEX.releases.indexOf(date) : INDEX.releases.length - 1);
   $("relname").textContent = date || "All dates";
   $("rel").setAttribute("aria-valuetext",date || "All dates");
-  $("pathwhen").value = date || "together";
+  connectionLink("",date);
   if (date) $("relname").textContent += " · Node colors show latest status";
   const absent = date && [...new Set(INDEX.files.filter(f => /Owners|Enrollments/.test(f.ds))
     .map(f => f.ds)).values()].find(ds => !INDEX.files.some(f => f.ds === ds && f.rel === date));
@@ -973,7 +909,7 @@ try { const l = JSON.parse(getPreference("layout") || "{}"); if (l.w) $("side").
   }
   $("back").onclick = () => { if (network && G) select(); else showList(); };
   $("network-list").onclick = networkDirectory;
-  for (const [id, key] of [["legendwrap", "legend"], ["advanced", "advanced"], ["connection", "connection"]]) {
+  for (const [id, key] of [["legendwrap", "legend"], ["advanced", "advanced"]]) {
     const el = $(id); el.open = getPreference(key) === "1";
     el.addEventListener("toggle", () => storePreference(key, el.open ? "1" : "0"));
   }

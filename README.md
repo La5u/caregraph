@@ -41,7 +41,9 @@ Requires Python 3.12+, Node 22, `brotli`, and about 3 GB of free RAM.
     .venv/bin/python -I scripts/build_site.py --public       # site/dist/ (creates ~/.config/caregraph/person_hmac_key on first run)
     .venv/bin/python -I scripts/site_sanity.py               # publication check
     python3 -IB scripts/test_site_tables.py                 # data and attribution tests
+    python3 -IB scripts/test_company_rows.py                # grouped corporate source rows
     node site/test_logic.js && node site/test_loading.js     # logic and loading tests
+    node site/test_case.js                                  # local review, backup and export scope
     node site/test_data.js                                  # browser rules on all built records, totals and releases
 
 With system Python Playwright, Chromium and WebGL2 available, test the built site on a local server.
@@ -49,6 +51,7 @@ With system Python Playwright, Chromium and WebGL2 available, test the built sit
     systemd-run --user --scope -p MemoryMax=1800M -p MemorySwapMax=1400M /usr/bin/python3 -BP scripts/site_smoke.py
 
 The smoke test checks evidence, navigation, downloads, storage and WebGL fallbacks, and a throttled first visit.
+Add `--desktop-review` for the [December 2026 public data regressions](docs/desktop_review.md), including a full agency CSV.
 Rebuild indicators before building the site. Publish only `site/dist/` after the publication check passes.
 
 Keep the key secret and backed up: anyone with it can recompute codes from CMS IDs, and a new key changes every code.

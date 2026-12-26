@@ -14,10 +14,10 @@ function $(id) {
   return elements.get(id);
 }
 const app = vm.createContext({
-  $, PRIVATE_VIEW:false, LATEST:date, buildID:()=>"test", retrieved:()=>date, addEventListener:listen,
+  $, URLSearchParams, paymentKey:require("./graph_logic.js").paymentKey, PRIVATE_VIEW:false, LATEST:date, buildID:()=>"test", retrieved:()=>date, addEventListener:listen,
   localStorage:{getItem:k=>storage.get(k) ?? null, setItem:(k,v)=>storage.set(k,v), removeItem:k=>storage.delete(k)},
   document:{body:$("body"),getElementById:$,querySelectorAll:()=>[],addEventListener:listen},
-  lookupAgency:()=>agency, titleOf:n=>n.id, agencyHash:()=>"#", compareHash:()=>"#",
+  loadIndex:async()=>({releases:[date]}),lookupAgency:()=>agency, titleOf:n=>n.id, agencyHash:()=>"#", compareHash:()=>"#",
   paymentSummary:()=>0, totalsText:()=>"", esc:v=>String(v ?? "").replaceAll("<","&lt;")
 });
 for (const file of ["tables.js","case.js"])
@@ -39,6 +39,29 @@ function recheck() {
   events.click({target:{closest:()=>button}});
 }
 async function test() {
+  const before = "2024-10-01", after = "2025-01-02";
+  const a = {id:"O1",kind:"hha",ccn:"012345",first_seen:"2023-01-01",last_seen:before};
+  const b = {...a,id:"O2",first_seen:after,last_seen:"2026-01-01"};
+  const byId = new Map([[a.id,a],[b.id,b]]);
+  const dates = (href,n=a) => [...app.evidenceDates({href,ids:[a.id,b.id]},n,byId)];
+  assert.deepEqual(dates("#/filing/O1?release=2026-10-21"),[]);
+  assert.deepEqual(dates(`#/filing/O1?before=${before}&release=${after}`),[before,after]);
+  const href = "#/compare/O1/O2?date="+date;
+  assert.deepEqual(dates("#/compare/O1/O2"),[""]);
+  assert.deepEqual(dates(href),[date,before]);
+  assert.deepEqual(dates(href,b),[date,after]);
+  assert.deepEqual(dates(href,{...b,ccn:"111111"}),[date]);
+  assert.deepEqual(dates(href,{...b,first_seen:before}),[date]);
+  // One failed download must stop the remaining requests after the current batch.
+  const calls = [];
+  await assert.rejects(app.mapLimited([0,1,2,3],async i=>{
+    calls.push(i);
+    if (!i) throw Error("offline");
+    return i;
+  },2), /offline/);
+  assert.deepEqual(calls,[0,1]);
+  assert.deepEqual([...await app.mapLimited([2,1,0],async i=>i,2)],[2,1,0]);
+
   $("casetray").open = true;
   app.addToCase(agency.id);
   mark("reviewed");
@@ -125,6 +148,6 @@ async function test() {
   assert.equal(preview.childElementCount,0);
   assert.equal(filing.checked,false);
   assert.equal(renders,3);
-  console.log("Case marks, rechecks, backup merges, review refresh and cross-tab sync passed.");
+  console.log("Case dates, export failures, marks, rechecks, backup merges, review refresh and cross-tab sync passed.");
 }
 test().catch(error=>{ console.error(error); process.exitCode = 1; });

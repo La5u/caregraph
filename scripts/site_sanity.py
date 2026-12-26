@@ -134,8 +134,39 @@ def check_site(root):
     assert all(n.get("revision") for n in agencies)
     for n in agencies:
         for prior in n.get("prior", []):
-            assert set(prior) <= {"f", "name", "dba", "kind", "ccn", "npi", "city", "state"}
+            assert set(prior) <= {"f", "name", "dba", "kind", "ccn", "npi", "city", "state", "paid"}
             assert not prior.get("ccn") or prior["ccn"] not in suppressed
+            assert set(prior["f"]) <= set(n["ef"])
+    # Recompute address amounts directly from each filing's type and provider ID.
+    provider_pay = {}
+    with duckdb.connect(str(root / 'data/fraud.duckdb'), read_only=True) as db:
+        db.execute("SET threads=2; SET memory_limit='384MB'")
+        for kind in ("hha", "hospice"):
+            sql = f"SELECT PRVDR_ID, TRY_CAST(TOT_MDCR_PYMT_AMT AS DOUBLE) FROM {kind}_pac_2024 WHERE SMRY_CTGRY='PROVIDER'"
+            provider_pay.update({(kind, ccn): paid for ccn, paid in db.execute(sql).fetchall() if ccn})
+
+    def check_address_totals(address, rows):
+        providers, in_year = {}, set()
+        for row in rows:
+            n = by_id[row["id"]]
+            for i in row["files"]:
+                assert i in n["ef"]
+                r = next((p for p in n.get("prior", []) if i in p["f"]), n)
+                key = r["kind"], r.get("ccn")
+                paid = provider_pay.get(key)
+                assert r.get("paid", n.get("paid")) == paid, "Wrong payment for filing identity"
+                if index["files"][i]["rel"].startswith("2024-"):
+                    in_year.add(n["id"])
+                    providers[key] = True
+                else:
+                    providers.setdefault(key, False)
+        assert address["listed_2024"] == len(in_year)
+        for suffix in ("", "_ever"):
+            cents = [round(provider_pay[k] * 100) for k, listed in providers.items()
+                     if (listed or suffix) and provider_pay.get(k) is not None]
+            assert address["paid_providers" + suffix] == len(cents)
+            assert address["paid" + suffix] == (sum(cents) / 100 if cents else None)
+
     def check_totals(g, ids):
         actual = helpers["payment_summary"](by_id[eid] for eid in set(ids))
         assert actual["paid_providers"] == g["paid_providers"] and actual["paid"] == g.get("paid"), "Repeated payment"
@@ -159,18 +190,45 @@ def check_site(root):
     assert enrollment_ids == set(by_id)
     release_pairs = {ds: set(helpers["release_pairs"](index["files"], ds)) for ds in {f["ds"] for f in index["files"]}}
     event_count = 0
-    for before, after in tables["pairs"]:
+    changed_pairs = defaultdict(list)
+    for position, (before, after) in enumerate(tables["pairs"]):
         pair = json.loads((dist / "changes" / ((before or "extract") + "_" + after + ".json")).read_text())
+        assert set(pair["agencies"]) == {e["id"] for e in pair["events"]}
+        for eid, display in pair["agencies"].items():
+            changed_pairs[eid].append(position)
+            n = by_id[eid]
+            for key, date in (("left", before), ("right", after)):
+                i = next((f for f in n.get("ef", []) if before and index["files"][f]["rel"] == date), None)
+                if i is None:
+                    assert display[key] is None
+                else:
+                    filing = next((p for p in n.get("prior", []) if i in p["f"]), n)
+                    assert display[key] == {k: filing.get(k) for k in ("name", "state", "ccn")}
+            latest = {k: n.get(k) for k in ("name", "state", "ccn")}
+            if n.get("ef") and (display["right"] or display["left"]) != latest:
+                assert display["reference"] == {**latest, "date": n["last_seen"]}
+            else:
+                assert "reference" not in display
         for event in pair["events"]:
             assert event["before"] == before and event["release"] == after
             assert event["id"] in by_id and pair["agencies"][event["id"]]["revision"]
             if before:
                 assert (before, after) in release_pairs[event["ds"]]
+            if "old_ds" in event:
+                assert (before, after) in release_pairs[event["old_ds"]]
+            if "related_release" in event:
+                assert not event.get("transition") and after != event["related_release"]
+                assert after[:7] == event["related_release"][:7]
+                assert (before, event["related_release"]) in release_pairs[event["ds"].replace(" All Owners", " Enrollments")]
+            if event["event"] == "Owner/control role changed":
+                a, b = [{r[3] for r in event[k]} for k in ("old", "new")]
+                assert a and b and a != b
             if event["event"] == "Reported share changed":
                 a, b = [{Decimal(r[1]) for r in event[k] if r[1]} for k in ("old", "new")]
                 assert a and b and a != b, "Empty or formatting-only share change"
         event_count += len(pair["events"])
     assert event_count == tables["change_count"]
+    assert all(n.get("pairs", []) == changed_pairs[n["id"]] for n in agencies)
     del pair
     metrics_seen = set()
     for path in (dist / "m").glob("*.json"):
@@ -185,7 +243,7 @@ def check_site(root):
     paths = json.loads((dist / "path-names.json").read_text())
     assert {k for k, kind in zip(paths["ids"], paths["kinds"]) if kind in "hH"} == set(by_id)
     path_data = json.loads((dist / "path-edges.json").read_text())
-    assert len(path_data["edges"]) == len(path_data["strong"]) * 4 == len(path_data["seen"]) * 4
+    assert len(path_data["edges"]) == len(path_data["strong"]) * 4 == len(path_data["seen"]) * 4 == len(path_data["qualifying"]) * 4
     assert all(strong & seen == strong for strong, seen in zip(path_data["strong"], path_data["seen"]))
     assert path_data["releases"] == index["releases"]
     assert 's' not in path_data['cat'], 'Same-name path edge published'
@@ -216,7 +274,7 @@ def check_site(root):
                     address = addresses.pop(key)
                     tenants = {r["id"] for r in rows}
                     assert address["ever"] == len(tenants)
-                    check_totals(address, tenants)
+                    check_address_totals(address, rows)
                     occupied = defaultdict(set)
                     for r in rows:
                         for i in r["files"]:
@@ -238,6 +296,8 @@ def check_site(root):
                         i = mapping[k]
                         assert ids[edges[4*i]] == e["from"].split("@")[0] and ids[edges[4*i+1]] == e["to"]
                         assert path_data["seen"][i] == mask(e["fs"])
+                        assert path_data["qualifying"][i] == mask(
+                            f for r in recs if r.get("code") in ("34", "35", "38", "43") for f in r["f"])
                         strong_mask = 0 if e.get("weak") else mask(
                             f for r in recs if r.get("addr") or r.get("code") in ("34", "35", "38", "43") for f in r["f"])
                         assert path_data["strong"][i] == strong_mask, "Incorrect dated path membership"
@@ -245,7 +305,14 @@ def check_site(root):
                         assert e['cat'] != 'samename' and 'recs' not in e
                         assert e['fs'] == sorted({i for r in recs for i in r['f']}), 'Release membership'
                         for r in recs:
-                            assert set(r) <= {'f', 'role', 'code', 'pct', 'assoc', 'addr'}, 'Private record field'
+                            assert set(r) <= {'f', 'role', 'code', 'pct', 'assoc', 'addr', 'csv_rows'}, 'Private record field'
+                            if 'csv_rows' in r:
+                                assert byid[e['from']]['kind'] == 'org' and re.fullmatch(r'o[0-9]+@[^@]+', e['from'])
+                                assert set(r['csv_rows']) == set(map(str, r['f']))
+                                for file_id, nums in r['csv_rows'].items():
+                                    assert index["files"][int(file_id)]["ds"].endswith(" All Owners")
+                                    assert nums and all(type(v) is int and v > 0 for v in nums)
+                                    assert nums == sorted(set(nums))
                             if r.get('pct'):
                                 assert 0 <= float(r['pct']) <= 100, 'Ownership percentage'
                     counts['nodes'] += len(byid); counts['links'] += len(graph['edges'])

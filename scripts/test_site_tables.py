@@ -132,6 +132,104 @@ class PublicTables(unittest.TestCase):
         catalog = make_catalog(graph, self.files, {"O1": 1, "O2": "solo-O2"})
         self.assertEqual(catalog["addresses"][0]["overlap"], [])
 
+    def test_possible_transition_requires_same_baseline_month_series_and_direction(self):
+        for start, end, keep, related in (("2024-01-01", "2024-07-21", [0], True),
+                                          ("2024-01-02", "2024-07-21", [0], False),
+                                          ("2024-01-01", "2024-08-01", [0], False),
+                                          ("2024-01-01", "2024-07-21", [1], False)):
+            with self.subTest(start=start, end=end, keep=keep):
+                files = [{"ds": "Hospice Enrollments", "rel": d} for d in (start, end)]
+                files += self.files[3:5]
+                recs = {("01", "34", "Owner", None, None, "A"): [2]}
+                events = changes_for({"O1": dict(self.enr["O1"], ef=keep)}, {("I1", "O1"): {"recs": recs}},
+                                     files, self.names, {"I1": "PUB"})
+                event = next(e for e in events if e.get("party"))
+                self.assertNotIn("transition", event)
+                self.assertEqual(event.get("related_release"), end if related else None)
+
+    def test_role_set_change_is_not_turnover(self):
+        records = {("01", "34", "Direct", "100", None, "A"): [3],
+                   ("01", "35", "Indirect", "100", None, "A"): [4],
+                   ("01", "43", "Control", None, None, "A"): [3, 4]}
+        events = changes_for({"O1": self.enr["O1"]}, {("I1", "O1"): {"recs": records}},
+                             self.files, self.names, {"I1": "PUB"})
+        self.assertEqual([e["event"] for e in events], ["Owner/control role changed"])
+        change = events[0]
+        self.assertEqual(change["party"], "PUB")
+        self.assertEqual(change["code"], "34, 43 → 35, 43")
+        self.assertEqual(sorted(r[3] for r in change["old"]), ["34", "43"])
+        self.assertEqual(sorted(r[3] for r in change["new"]), ["35", "43"])
+
+    def test_switch_series_keeps_both_files_and_compares_real_differences(self):
+        files = [{"ds": ds, "rel": d} for ds in ("HHA Enrollments", "Hospice Enrollments",
+                                                 "HHA All Owners", "Hospice All Owners")
+                 for d in ("2024-01-01", "2024-04-01")]
+        n = dict(self.enr["O1"], ef=[0, 3])
+        recs = {("01", "34", "Owner", "33.00", None, "A"): [4],
+                ("01", "34", "Owner", "33", None, "A"): [7]}
+        links = {("I1", "O1"): {"recs": recs}, ("a1", "O1"): {"recs": {"1 MAIN ST": [0, 3]}}}
+        events = changes_for({"O1": n}, links, files, self.names, {"I1": "PUB"})
+        self.assertEqual([e["event"] for e in events], ["Provider file series changed"])
+        self.assertEqual(events[0]["shared_parties"], ["PUB"])
+        self.assertEqual(events[0]["old_ds"], "HHA Enrollments")
+        self.assertEqual(events[0]["ds"], "Hospice Enrollments")
+        links["O9", "O1"] = {"recs": {("09", "43", "Control", None, None, "B"): [7]}}
+        events = changes_for({"O1": n}, links, files, self.names, {"I1": "PUB"})
+        added = next(e for e in events if e.get("party") == "O9")
+        self.assertEqual(added["old_ds"], "HHA All Owners")
+        self.assertEqual(added["ds"], "Hospice All Owners")
+        self.assertEqual(added["event"], "Owner/control added")
+
+    def test_comparison_identities_separate_filings_and_references(self):
+        identity = helpers["comparison_identity"]
+        dates = [f["rel"] for f in self.files]
+        n = dict(self.enr["O1"], ef=[0, 2], ccn="000003",
+                 prior=[{"f": [0], "name": "EARLIER NAME", "state": "AZ", "ccn": "000001"}])
+        earlier = {"name": "EARLIER NAME", "state": "AZ", "ccn": "000001"}
+        latest = {"name": "A CARE", "state": "CA", "ccn": "000003"}
+        self.assertEqual(identity(n, self.files, dates[0], dates[2]), {"left": earlier, "right": latest})
+        absent = identity(n, self.files, dates[0], dates[1])
+        self.assertEqual(absent, {"left": earlier, "right": None, "reference": {**latest, "date": dates[2]}})
+        self.assertEqual(identity(n, self.files, dates[1], dates[2]), {"left": None, "right": latest})
+        # Owner files can mention a business with no enrollment record in any release.
+        self.assertEqual(identity({"name": "Owner file only"}, self.files, dates[0], dates[1]),
+                         {"left": None, "right": None})
+        for before, after in (("", dates[2]), (dates[1], dates[-1])):
+            result = identity(n, self.files, before, after)
+            self.assertIsNone(result["left"])
+            self.assertIsNone(result["right"])
+            self.assertEqual(result["reference"], {**latest, "date": dates[2]})
+
+    def test_address_amount_uses_dated_provider_once_per_type_and_year(self):
+        files = [self.files[0], {"ds": "Hospice Enrollments", "rel": "2026-01-01"}]
+        a = dict(self.enr["O1"], ef=[0, 1], ccn="000222",
+                 prior=[{"kind": "hospice", "ccn": "000111", "f": [0]}])
+        b = dict(self.enr["O2"], ef=[0], ccn="000111")
+        graph = {"enr": {"O1": a, "O2": b}, "links": {}, "names": self.names, "LATEST": "2026-01-01",
+                 "addr_enr": {"a1": {"O1", "O2"}}, "addr_links": {
+                     ("a1", "O1"): {"recs": {"1 MAIN ST": [0, 1]}},
+                     ("a1", "O2"): {"recs": {"1 MAIN ST": [0]}}},
+                 "pay": {("hos", "000111"): (3, 20)}, "MULTITENANT": {}, "virt_addr": set(), "bldg": {}}
+        result = make_catalog(graph, files, {"O1": 1, "O2": 1})
+        r = result["addresses"][0]
+        self.assertEqual((r["listed_2024"], r["paid_providers"], r["paid"]), (2, 1, 20))
+        self.assertEqual((r["paid_providers_ever"], r["paid_ever"]), (2, 70))
+        self.assertEqual(sum(bool(n["pairs"]) for n in result["agencies"]), 2)
+        files[0] = dict(files[0], rel="2025-01-01")
+        later = make_catalog(graph, files, {"O1": 1, "O2": 1})["addresses"][0]
+        self.assertEqual((later["listed_2024"], later["paid_providers"], later["paid"]), (0, 0, None))
+        self.assertEqual(later["paid_ever"], 70)
+
+    def test_visit_years_stable_when_database_scan_order_changes(self):
+        from unittest.mock import Mock
+
+        db = Mock()
+        rows = [(year, "012345", "TX", 20, 200, 15, 32, None) for year in ("2024", "2023")]
+        for order in (rows, rows[::-1]):
+            db.execute.return_value.fetchall.return_value = order
+            [(ccn, base, years)] = helpers["hospice_visit_comparisons"](db, {"012345"})
+            self.assertEqual((ccn, base, list(years)), ("012345", "2024", ["2023", "2024"]))
+
     def test_public_records_and_reasons(self):
         rows = helpers["public_records"]([{"f": [1], "aid": "9", "nm": "A B", "role": "OWNER", "assoc": "2024-01-01"},
                                           {"f": [2], "aid": "7", "nm": "A B", "role": "OWNER", "assoc": "2024-01-01"}])

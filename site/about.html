@@ -15,26 +15,34 @@
 <h2>Following a lead</h2>
 <p><b>Find an enrollment.</b> Start in <a href="index.html#/agencies">Agencies</a> with a name, place, public party code,
 enrollment ID, CMS Certification Number (CCN) or agency National Provider Identifier (NPI). Keep leading zeros when pasting IDs.
+Use Paste IDs to check a list in one tab. Choose “Search companies, person codes and addresses” for those additional results.
 Look for a match to an earlier filing. A CCN can appear on several enrollments. Open the agency and use Compare to check
 both sets of names, addresses, roles and dates. You can follow a listed party even if the agency has no numbered network.</p>
 <p><b>Check the date.</b> All releases shows each link’s latest listed role. Select one release to see the roles and addresses
 in that file. Open a row to compare the stated fields with the CMS query or original file. A query may return several rows.
 First and last seen describe the available releases. Certification, reported association and revocation effective dates
-are separate event dates. A missing file leaves a gap in what can be checked.</p>
+are separate event dates. A missing file leaves a gap in what can be checked. If the enrollment file has a different date,
+Source CSV puts the latest known enrollment in separate reference columns. A reference does not fill the gap.</p>
 <p><b>Compare filings.</b> <a href="index.html#/changes">Changes</a> opens on the latest comparable pair. Choose a pair,
-an event and whether the enrollment itself appeared or disappeared. Open the comparison for both sources. A change could
-reflect a filing correction. A blank percentage is unknown. A reported zero is a value. Revocations are observations in a
-separate extract. Mark comparisons reviewed and check Case for saved enrollments whose evidence changed.</p>
+an event and an enrollment change filter. “Possibly related dates” matches an entry or exit in the same direction and
+provider series with a common starting release and different ending days in one month. Check both dates. A change of role or
+provider series can leave the same party in place. Open a comparison to see the rows on each side. The CSV keeps all events
+from matching comparisons and marks which ones matched the event filter. A blank share is unknown. A reported zero is a value.</p>
 <p><b>Check overlap.</b> In <a href="index.html#/addresses">Addresses</a>, open a row and pick a tenant to check which
 other enrollments appeared in the same releases. Expand the spellings to see the suites CMS reported.
 <a href="index.html#/networks">Networks</a> opens an example. Use <a href="index.html#/path">Find a connection</a>
 to check whether every step appeared in a common release. An any-time path may join listings from different years.
 Check the strength and source rows of each step.</p>
 <p><b>Read payments by provider.</b> Totals count each provider type and CCN once per year within a result set.
-Two overlapping sets can count the same payment. In the agency CSV, sum only the column marked “paid once”.
+The address table starts with providers listed there in at least one 2024 filing. Expand the payment cell for providers
+ever listed there. The totals cover the provider’s full year across locations. Never add overlapping address rows.
+In the agency CSV, sum only the column marked “paid once”.
 A CCN’s billing history can predate an enrollment or a change in operator. The date selector does not move annual measures
 into the selected release.</p>
-<p><b>Keep a case.</b> Save the enrollment, row, link, path or comparison. Under Share evidence, Evidence JSON preserves
+<p><b>Keep a case.</b> Saving evidence adds each new enrollment with All releases selected. Saving an agency from a dated
+view selects that filing. Change the range on its Case card. Source CSV also includes saved evidence dates and any separate
+revocation extract used for the latest status. Mark rechecked updates the last check while keeping Follow up or Referred.</p>
+<p><b>Share evidence.</b> Evidence JSON preserves
 saved links and citations for another browser. Review the selected evidence before sharing. Observations, alternative
 explanations, next checks and review marks stay out of public exports. Private backups include them.
 Import a file under Private backup &amp; import and review the preview before merging. Back up before clearing browser data,
@@ -43,9 +51,10 @@ download a private backup from the tab with the warning, reload it and merge the
 <h2>What it shows</h2>
 <p>Medicare hospices and home health agencies (HHAs) grouped into <b>networks</b>: agencies that share an owner,
 a person with operational control, or a practice address in CMS ownership and enrollment files. Officers, directors
-and managing employees are drawn inside networks but never join two networks. Very common links are also excluded from
-joining: people or organizations on many enrollments (chains, consultants), holding companies on more than five enrollments,
-executive-suite / virtual-office addresses, and addresses with many agencies.</p>
+and managing employees can appear inside networks without joining them. A company on more than five enrollments
+or a person on more than 25 does not join networks. Party and Compare still show dates with ownership or control on both
+filings. Find a connection explains direct links skipped by the default search. Virtual offices and addresses with many
+agencies are also excluded from joining networks.</p>
 
 <h2>What it does not show</h2>
 <p><b>Nothing here is an allegation of fraud or wrongdoing.</b> Shared owners and addresses are normal in health care:
@@ -63,7 +72,9 @@ Different IDs stay separate, with one exception: two IDs with the same name are 
 (people: same first, middle and last name, with the full middle name, not just an initial; organizations: same full name
 including the legal form). For matching and company labels we use the latest nonempty name reported for that ID.
 If filings on the same date disagree, a fixed alphabetical order breaks the tie. Verify the name in the original file
-for the date you are investigating. An incorrect or reused CMS ID can still produce an incorrect link.</p>
+for the date you are investigating. A CareGraph code may group several CMS IDs. For grouped companies with a published
+corporate code, use the CSV data row numbers in the citation. Count the first record after the header as 1, using a CSV
+reader so that line breaks inside a field stay in one record. An incorrect or reused CMS ID can still produce an incorrect link.</p>
 <p><b>Roles.</b> The CMS owner files list owners, people with operational or managerial control, officers, directors and
 W-2 managing employees. A managing employee, officer or director listing does not imply ownership, and none of these
 listings implies wrongdoing.</p>

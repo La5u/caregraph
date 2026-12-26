@@ -2,17 +2,38 @@
 
 26 December 2026 · Commit `b8cac7e` · Follow-up to the [original investigator audit](investigator_audit.md)
 
-**Fix saved evidence first.** A reviewer can see the right finding on screen, export it successfully and still leave a colleague unable to verify it. Next, fix misleading ownership and payment summaries. The fastest workflow improvement is to retire the broken connection form in Networks.
+**Follow-up on 26 December.** The desktop fixes below passed local checks using the September 2026 filings and October revocation extract. Record IDs are test cases. A shared listing, change or payment does not establish wrongdoing.
 
-Opus traced the data and citations. Neon walked the investigation and recovery workflows. Both reviewed the same commit independently. The checks below combine their findings with separate desktop Chromium reproductions and counts from the public build. Record IDs are test cases. A shared listing, change or payment does not establish wrongdoing.
+## What changed for investigators
 
-## What investigators can do now
+- **Save comparison** keeps both filings, the rows behind shared roles and the before/after values in Evidence JSON. An absent role and a missing file have different labels. Saving a row keeps its date and adds the agency with **All releases** by default. Change its **Export range** in Case. Previously saved citations keep their original content.
+- **Source CSV** separates the filing identity from a dated enrollment reference when the release lacks an enrollment row. It includes a separate revocation extract when relevant. Grouped companies have original CSV record numbers, starting at 1 after the header.
+- **Changes** distinguishes a switch of provider file series, a continuing party changing roles, and an enrollment entry or exit on a nearby publication date. The CSV keeps the two dates’ enrollment details separate and leaves gaps blank. Reference columns link to the latest known enrollment. Exported rows show which events matched and which give context.
+- **Find a connection** uses one search form. A shared owner excluded by the network rules still appears with the dates of the qualifying roles. Ordinary agency searches offer a separate company, person code and address search.
+- **Addresses** counts 2024 payments for providers listed there in 2024, using the provider type and CCN on each filing. Expand the amount for all past and present tenants. Provider payments can appear at several addresses.
+- **Case** retains the last review through priority changes. Use **Mark rechecked** to acknowledge a revision. Restoring a backup refreshes open filings. Back restores a pasted batch and its results without putting the list in the URL.
 
-- Save the agency from **All releases** before saving individual rows. For an already dated case entry, remove the agency from the list and add it again from All releases. Separately saved evidence stays in Case. Verify the selected filing in Agency CSV.
-- For a possible handoff, save both dated rows and include **Source CSV** with Evidence JSON. Verify the two release dates and role codes. For removals, include the later file and describe what you looked for.
-- Use **Find a connection** from the agency page (`#/path`). If the default search finds nothing, check Compare and inspect each shared role. Including weak links broadens the search to other kinds of relationships too.
+## Verification after the fixes
 
-## Highest priority
+| Check | Result on the local public data |
+|---|---|
+| Saved evidence | All 5,794 qualifying role citations present at 540 two-enrollment boundaries, including all 122 pairs with a shared party. The removal example includes the later file and describes the missing role. |
+| Filing history | Checked names, states, provider types, CCNs and NPIs against all 270,766 observations in 30 enrollment CSVs. The public build substituted trade or generic names for 384 protected name occurrences. The Houston row retains `071798`. The earlier CCN `101569` survives a filtered export. A dated case cites the October revocation extract separately. |
+| Changes | Verified the dated identities in all 120,360 events from 17 Chromium CSV exports. Across 33,931 comparisons, the filed names differed from the latest in 923 cases, CCNs in 13 and states in 7. |
+| Source CSV | Checked the export logic on 3,238,058 dated records. All 173,641 owner rows without a same-day enrollment file and all 539 revocation extracts kept the separate enrollment reference. |
+| Company tracing | Checked 53,253 original record numbers in 30 CSVs. All 6,568 combinations without an exact company ID **and role** have locators. The original 6,367 count below tested the ID alone. |
+| Networks | Party, Compare and the path explanation agree on all 15 shared dates for `o244561702`. All 1,316 affected parties retain their qualifying dates. All 261 incorrect address explanations now describe the timing of the listings. Another 222 addresses outside numbered networks have the same explanation. |
+| Ownership | Recomputed all 93,237 role, share and association events from 92,559 qualifying links. The queue flags 2,996 January events on 972 enrollments as possibly related and reports 2,182 changes of role set across all releases. |
+| Payments | The Tampa address has no providers listed there in 2024. The $82,280,919 appears only in the all-tenants detail. |
+| Workflow | The review, backup, batch and suggestion checks passed in Chromium. The latest share filter exports 838 matches and 1,238 context events after reclassification. The full agency export reports progress and preserves all 22,227 enrollments in display order. |
+| Desktop layout | Agencies, Addresses and Changes fit without horizontal scrolling at 1,024, 1,140, 1,280, 1,440 and 1,920 pixels in Chromium. |
+| Requests | Review changes for `O20141013002201` fetched 2 of 17 comparison files. Searching `care` fetched the agency index alone until the broader search was selected. |
+
+[Build and test commands](../README.md) include [full-data checks](../site/test_data.js) and the [desktop Chromium regressions](../scripts/site_smoke.py) under `--desktop-review`. The latter use specific public releases and enrollment IDs. Update those fixtures when changing the source snapshot.
+
+## Original findings at `b8cac7e`
+
+Opus traced the data and citations. Neon walked the investigation and recovery workflows. Both reviewed the same commit independently. Their findings below include separate desktop Chromium reproductions and counts from that build. The failure counts describe the original build.
 
 ### 1. Saving a comparison can drop the evidence for its conclusion
 
@@ -106,7 +127,7 @@ Neon flagged three expensive actions. Chromium confirmed the requests with cold 
 | Search `care` | Both large indexes | 18.3 MB | 5.26 MB | Offer a separate action to search parties and addresses. |
 | [Export every agency](../site/tables.js#L523) | 256 metric files beyond the agency list | 12.9 MB | 3.34 MB | Show progress and test exported rows for completeness. |
 
-## Verification and limits
+## Original verification and limits
 
 - Opus 5.6 and Neon reviewed `b8cac7e` in separate clean checkouts. Line references use that commit. Targeted desktop checks used local public build `55c3f3faa62655ab151f`, Chromium at 1280 × 800 and external requests blocked. No live CMS or deployed-site check.
 - The [publication check](../scripts/site_sanity.py) passed on 1,573 files from the committed build. Nine Python tests, JavaScript logic, loading, built-data checks and the browser smoke suite passed on both the committed and working builds. The reproductions above expose gaps in that coverage.

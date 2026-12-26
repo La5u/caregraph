@@ -3,7 +3,8 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const {paymentSummary, countedPayment, projectEdge, enrollmentMatch, shardKey} = require("./graph_logic.js");
+const vm = require("node:vm");
+const {paymentSummary, countedPayment, projectEdge, enrollmentMatch, shardKey, identityForFile} = require("./graph_logic.js");
 const dist = process.argv[2] || path.join(__dirname, "dist");
 const versions = fs.readdirSync(path.join(dist, "data"));
 assert.equal(versions.length, 1, "Expected one complete public build");
@@ -36,12 +37,28 @@ for (const n of agencies.values()) {
 for (const file of fs.readdirSync(path.join(data, "a"))) {
   for (const [id, rows] of Object.entries(read("a/" + file))) {
     assert.equal(file, shardKey(id) + ".json");
-    const tenants = [...new Set(rows.map(r => r.id))].map(id => agencies.get(id));
-    checkPayments(tenants, addresses.get(id));
+    const address = addresses.get(id);
+    const all = [], inYear = [];
+    for (const r of rows) for (const i of r.files) {
+      const n = agencies.get(r.id);
+      assert(n.ef.includes(i));
+      const x = identityForFile(n,i);
+      all.push(x);
+      if (index.files[i].rel.startsWith("2024-")) inYear.push(x);
+    }
+    assert.equal(new Set(inYear.map(n=>n.id)).size,address.listed_2024);
+    checkPayments(inYear,address);
+    checkPayments(all,{paid:address.paid_ever,paid_providers:address.paid_providers_ever});
     addresses.delete(id);
   }
 }
 assert.equal(addresses.size, 0);
+// Retain the graph rows for non-overlapping pairs so we can inspect the proof
+// produced by the real Compare view, independent of the selected release.
+const pairs = Object.values(read("shared-ccns.json")).filter(ids=>ids.length === 2)
+  .map(ids=>ids.map(id=>agencies.get(id)).sort((a,b)=>a.first_seen.localeCompare(b.first_seen)))
+  .filter(([a,b])=>a.last_seen < b.first_seen);
+const recordsById = new Map(pairs.flat().map(n=>[n.id, {agency:n,all:[]}]));
 for (const file of fs.readdirSync(path.join(data, "g"))) {
   const records = read("r/" + file);
   for (const [id, graph] of Object.entries(read("g/" + file))) {
@@ -50,8 +67,10 @@ for (const file of fs.readdirSync(path.join(data, "g"))) {
       checkPayments(graph.nodes.filter(n => agencies.has(n.id)), groups.get(id));
       groups.delete(id);
     }
+    const nodes = keyed(graph.nodes);
     for (const [i, edge] of graph.edges.entries()) {
       edge.recs = records[id][i];
+      recordsById.get(edge.to)?.all.push({...edge,party:nodes.get(edge.from)});
       const dates = new Set(edge.fs.map(f => index.files[f].rel));
       for (const date of index.releases) {
         const link = projectEdge(edge, index.files, date);
@@ -73,4 +92,37 @@ for (const file of fs.readdirSync(path.join(data, "g"))) {
   }
 }
 assert.equal(groups.size, 0);
+const view = vm.createContext({INDEX:index, DATA:"data/"+versions[0], location:{href:"http://localhost/"},
+  document:{addEventListener(){}}, URLSearchParams, esc:String, nice:String, sourceLink:()=>""});
+for (const file of ["graph_logic.js","evidence.js","workspace.js"])
+  vm.runInContext(fs.readFileSync(path.join(__dirname,file),"utf8"),view,{filename:file});
+let shared = 0, roles = 0;
+for (const [a,b] of pairs) {
+  const proof = [];
+  const html = view.boundaryHTML(recordsById.get(a.id),recordsById.get(b.id),proof);
+  const parties = [a,b].map(n=>{
+    const date = n === a ? a.last_seen : b.first_seen;
+    const prefix = date + " · enrollment " + n.id;
+    assert.ok(proof.some(s=>s.includes(" Enrollments · ") && s.includes(prefix)),prefix);
+    const listed = new Set();
+    for (const edge of recordsById.get(n.id).all) for (const r of edge.recs) {
+      if (!["34","35","38","43"].includes(r.code) || !r.f.some(i=>index.files[i].rel === date)) continue;
+      const party = String(edge.from).split("@")[0];
+      assert.ok(proof.some(s=>s.includes(prefix) && s.includes("CareGraph party code " + party + " · ") &&
+        s.includes("code " + r.code + " · ")), `Missing ${prefix} ${party} ${r.code}`);
+      listed.add(party);
+      roles++;
+    }
+    return listed;
+  });
+  const both = [...parties[0]].filter(p=>parties[1].has(p));
+  if (both.length) {
+    shared++;
+    for (const p of both) {
+      assert.ok(html.includes(p));
+      assert.ok(proof.some(s=>s.startsWith("Enrollment boundary") && s.includes(p)));
+    }
+  }
+}
+console.log(`test_data: verified ${roles} role citations at ${pairs.length} enrollment boundaries (${shared} with shared parties)`);
 console.log(`test_data: passed (${sets} payment sets, ${ids} identifiers, ${present} present and ${absent} absent link dates)`);

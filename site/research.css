@@ -123,7 +123,7 @@
   .table-scroll { overflow: visible; }
   .data-table thead th { position: sticky; top: 0; z-index: 2; box-shadow: 0 1px var(--edge); }
 }
-.page .data-table { min-width: 1000px; border-collapse: separate; border-spacing: 0; }
+.page .data-table { min-width: 960px; border-collapse: separate; border-spacing: 0; }
 .page .data-table :is(td, th) { padding: 9px 8px; border-color: var(--rule); }
 .data-table :is(td, th):first-child { padding-left: 14px; }
 .page .data-table thead th { font-size: 12px; color: var(--muted); vertical-align: middle; padding-block: 4px; background: var(--canvas); }
@@ -139,6 +139,7 @@
 .data-table.agencies td:nth-child(6), .data-table.agencies th:nth-child(6) { text-align: right; }
 .data-table.agencies td:is(:nth-child(3), :nth-child(4), :nth-child(5)) { white-space: nowrap; }
 .data-table.agencies td:nth-child(4) small { white-space: normal; }
+.data-table.changes td:is(:first-child, :last-child) { white-space: nowrap; }
 .pager input { width: 68px; }
 .more-results a { display: block; padding: 5px 8px; }
 #table-sort { margin-left: auto; font-size: 12px; color: var(--muted); }
@@ -147,6 +148,12 @@
 .page .chip { font-weight: 500; color: var(--brand); background: var(--soft); padding: 2px 7px; white-space: normal; }
 .page .empty { margin: 20px auto; text-align: center; }
 .page button[data-address] { text-align: left; }
+.data-table.addresses td:nth-child(5) { width: 23%; }
+.data-table.addresses td:nth-child(6) small { white-space: nowrap; }
+.page .address-payments summary { font-size: 12px; color: var(--link); padding-bottom: 0; }
+#party-results > a { margin: 8px 0 2px; overflow-wrap: anywhere; }
+.source-row > small, .caseitem > small { display: block; margin-top: 3px; }
+.caseitem > label { display: flex; gap: 8px; align-items: center; margin: 8px 0 4px; }
 .matrix-scroll { overflow: auto; max-width: calc(96vw - 56px); max-height: 510px; }
 .matrix { border-spacing: 1px; margin: 10px 0; font-size: 12px; background: var(--edge); }
 .matrix :is(td,th) { min-width: 36px; padding: 5px 3px; text-align: center; background: var(--paper); }
@@ -222,6 +229,9 @@ details.block, .link-detail, .listing > details { padding-block: 5px; }
 :is(.compare-column, .listing, .path-step) p { overflow-wrap: anywhere; }
 .compare-column .block { padding: 6px 10px; margin-top: 10px; }
 #lookup-path { margin-block: 12px; }
+.excluded-roles .data-table { min-width: 680px; }
+.excluded-roles .data-table td:nth-child(2) { width: 32%; }
+.excluded-roles summary { padding: 0; }
 #lookup-path .split { margin: 8px 0; }
 #lookup-path .actions label { display: inline-flex; gap: 6px; align-items: center; }
 #path-results .path-step { border-left: 3px solid var(--brand); }
