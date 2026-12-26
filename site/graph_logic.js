@@ -70,7 +70,7 @@ function buildAdjacency(paths, strongOnly = false) {
   }
   return adj;
 }
-function shortestPath(adj, paths, from, to) {
+function shortestPath(adj, paths, from, to, allowed = null) {
   if (!Number.isInteger(from) || !Number.isInteger(to) || !adj[from] || !adj[to]) return null;
   if (from === to) return [];
   const prev = new Int32Array(adj.length).fill(-1), queue = new Uint32Array(adj.length);
@@ -79,6 +79,7 @@ function shortestPath(adj, paths, from, to) {
   while (head < tail) {
     const node = queue[head++];
     for (const i of adj[node]) {
+      if (allowed && !allowed(i)) continue;
       const a = paths.edges[i * 4], b = paths.edges[i * 4 + 1], next = a === node ? b : a;
       if (prev[next] !== -1) continue;
       prev[next] = i;
@@ -95,12 +96,31 @@ function shortestPath(adj, paths, from, to) {
   }
   return null;
 }
+// A shortest path through the union of releases can be impossible in every single file.
+// Search each release separately, breaking equal-length ties in favor of the newest release.
+function datedPath(adj, paths, from, to, {date = "", together = true, strong = false} = {}) {
+  const masks = strong ? paths.strong : paths.seen, releases = paths.releases;
+  const dates = date ? [date] : together ? [...releases].reverse() : [""];
+  let best = null;
+  for (const when of dates) {
+    if (when && !releases.includes(when)) continue;
+    const bit = when ? 1 << releases.indexOf(when) : -1;
+    const edges = shortestPath(adj, paths, from, to, i => masks[i] & bit);
+    if (!edges || best && edges.length >= best.edges.length) continue;
+    const common = edges.reduce((mask, i) => mask & masks[i], -1);
+    best = {edges, date: when, common: releases.filter((r, i) => common & (1 << i))};
+    if (edges.length <= 1) break;
+  }
+  return best;
+}
 function matchNames(paths, query, limit = 12) {
   const q = query.trim().toUpperCase(), matches = [[], [], []];
   if (q.length < 3 || limit <= 0) return [];
   for (let i = 0; i < paths.names.length; i++) {
     const name = paths.names[i].toUpperCase();
-    const rank = name === q ? 0 : name.startsWith(q) ? 1 : paths.search[i].includes(q) ? 2 : -1;
+    const id = paths.ids?.[i]?.toUpperCase(), extra = paths.search[i];
+    const rank = name === q || id === q || extra?.includes(q) ? 0 :
+      name.startsWith(q) ? 1 : name.includes(q) || id?.includes(q) || extra?.some(v=>v.includes(q)) ? 2 : -1;
     if (rank >= 0 && matches[rank].length < limit) matches[rank].push(i);
   }
   return matches.flat().slice(0, limit);
@@ -160,11 +180,80 @@ function timelineDateKey(value) {
   return us ? `${us[3]}-${us[1].padStart(2, "0")}-${us[2].padStart(2, "0")}` : text;
 }
 function edgeInRelease(edge, files, release) {
-  if (!edge.first) return true;
   const fs = edge.fs || (edge.recs || []).flatMap(r => r.f);
-  const datasets = new Set(fs.map(i => files[i].ds));
-  return files.some(f => f.rel === release && datasets.has(f.ds)) ? fs.some(i => files[i].rel === release)
-    : edge.first <= release && release <= edge.last;
+  return !release || fs.some(i => files[i]?.rel === release);
+}
+function roleCategory(r) {
+  if (r.addr) return "address";
+  return ({"34":"owner","35":"owner","38":"owner","43":"control","40":"officer","41":"officer",
+    "42":"manager","25":"manager"})[r.code] || "other";
+}
+function projectEdge(edge, files, date) {
+  if (!date) return edge;
+  const recs = (edge.recs || []).map(r => ({...r, f:r.f.filter(i => files[i]?.rel === date)})).filter(r => r.f.length);
+  if (!recs.length) return null;
+  const cats = new Set(recs.map(roleCategory));
+  const cat = ["owner","control","manager","officer","address","other"].find(k => cats.has(k));
+  const pct = [...new Set(recs.filter(r => roleCategory(r) === "owner" && r.pct != null).map(r => r.pct))];
+  return {...edge, recs, fs:[...new Set(recs.flatMap(r => r.f))], first:date, last:date, cat,
+    roles:[...new Set(recs.map(r => r.role || (r.addr ? "Practice address" : "Other")))],
+    weak:!!edge.weak || !["owner","control","address"].includes(cat), pct:pct.join("% / ") || null};
+}
+function paymentKey(n) { return [n.kind, n.ccn || n.id, "2024"].join("/"); }
+function paymentSummary(rows) {
+  const amounts = new Map();
+  for (const n of rows) if (n.paid != null) amounts.set(paymentKey(n), Math.round(n.paid * 100));
+  return {paid:amounts.size ? [...amounts.values()].reduce((a,b) => a+b, 0) / 100 : null, paid_providers:amounts.size};
+}
+function countedPayment(n, seen) {
+  const key = paymentKey(n);
+  if (n.paid == null || seen.has(key)) return "";
+  seen.add(key);
+  return n.paid;
+}
+function historyOnly(n) {
+  return !!n.shared_ccn || n.first_seen > "2024-12-31" || !!n.prior?.some(r=>r.ccn !== n.ccn || r.kind !== n.kind);
+}
+function identityAt(n, files, date) {
+  if (!date) return n;
+  const file = (n.ef || []).find(i=>files[i]?.rel === date);
+  if (file == null) return null;
+  const prior = n.prior?.find(r=>r.f.includes(file));
+  return prior ? {...n,...prior} : n;
+}
+function publicId(id) { return String(id).split("@")[0]; }
+function groupFor(n) { return n.group ?? "solo-" + n.id; }
+function formatDates(dates) { return [...new Set(dates)].sort().join(", "); }
+function rowDates(r, files) { return [...new Set(r.f.map(i => files[i].rel))].sort(); }
+function linkDates(e, files, ownership = false) {
+  return [...new Set(e.recs.filter(r => !ownership || ["owner","control"].includes(roleCategory(r)))
+    .flatMap(r => rowDates(r, files)))].sort();
+}
+function sharedDates(a, b) { const other = new Set(b); return a.filter(d => other.has(d)); }
+const identifiers = [["id","Enrollment ID"],["ccn","CCN"],["npi","NPI"]];
+const searchFields = [["name","Agency"],["dba","Trade name"],["city","City"],["state","State"],["address","Address"],...identifiers];
+function enrollmentMatch(n, query, exact = false) {
+  const q = query.trim().toUpperCase();
+  if (!q) return "";
+  const variants = n.prior ? [n,...n.prior] : [n];
+  for (const fields of exact ? [identifiers] : [identifiers,searchFields]) {
+    for (const row of variants) for (const [k,label] of fields) {
+      const value = row[k]?.toUpperCase();
+      if (fields === identifiers ? value === q : value?.includes(q))
+        return row === n ? label : "Earlier " + label + " · " + row[k];
+    }
+  }
+  return "";
+}
+function groupChanges(events) {
+  const groups = new Map();
+  for (const e of events) {
+    const key = [e.id,e.before,e.release].join("/");
+    if (!groups.has(key)) groups.set(key, {key,id:e.id,before:e.before,release:e.release,events:[]});
+    groups.get(key).events.push(e);
+  }
+  return [...groups.values()].map(g => ({...g, event:[...new Set(g.events.map(e => e.event))].join(" · "),
+    detail:g.events.map(e => e.detail).join(" · "), transition:g.events.some(e => e.transition)}));
 }
 
 // Positions for neighbours gathered around a centre in non-touching rings (ported from the sibling viewer).
@@ -211,6 +300,7 @@ function nodeMarkdown(d) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = {defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
+  module.exports = {identityAt, datedPath, roleCategory, projectEdge, paymentKey, paymentSummary, countedPayment, historyOnly,
+    publicId, groupFor, rowDates, linkDates, sharedDates, enrollmentMatch, groupChanges, defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
     datasetUrl, latestFile, latestRecord, separateDots, buildAdjacency, shortestPath, matchNames, compareTableValues, csvRows, edgeInRelease, timelineDateKey, ringPositions, nodeMarkdown};
 }

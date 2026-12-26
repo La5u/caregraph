@@ -9,7 +9,9 @@ import json
 import re
 import runpy
 import time
+import sys
 from collections import Counter, defaultdict
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -27,14 +29,11 @@ def strings(value):
             yield from strings(item)
 
 
-def check_site(root):
-    started = time.monotonic()
-    built = root / 'site/dist'
-    helpers = runpy.run_path(str(root / 'scripts/site_tables.py'))
+def privacy_scanner(root, helpers):
     words = helpers['words']
     db = duckdb.connect(str(root / 'data/fraud.duckdb'), read_only=True)
     db.execute("SET threads=2; SET memory_limit='384MB'")
-    names, ids, orgs, individual_orgs = helpers['owner_identities'](db)
+    names, private_ids, orgs, individual_orgs = helpers['owner_identities'](db)
     # Full public business names, never a blanket exception for the contained person's name.
     public_names = {n for n in orgs if not helpers['person_like'](n, names, individual_orgs)}
     public_numbers = set()
@@ -52,7 +51,7 @@ def check_site(root):
         if len(tokens) >= 2 and helpers['contains_name'](name, names):
             allowed[tokens[:2]].add(tokens)
     print('Allowlist: public business, street and city names containing owner names:', sum(map(len, allowed.values())))
-    print('Allowlist: public identifiers overlapping individual associate IDs:', len(public_numbers & ids))
+    print('Allowlist: public identifiers overlapping individual associate IDs:', len(public_numbers & private_ids))
     exempt, failures = Counter(), Counter()
     STREET_TYPES = set("RD ROAD ST STREET DR DRIVE HWY HIGHWAY BLVD AVE AVENUE PKWY PARKWAY LN LANE CT PL WAY CIR TRL FWY SQ TER EXPY LOOP MARIN".split())
     def scan(value, filename):
@@ -74,13 +73,21 @@ def check_site(root):
                     failures[filename + ': person name'] += 1
         for token in tokens:
             numeric = re.fullmatch(r'[PO]?(0*\d+)', token)
-            if numeric and (numeric[1] in ids or numeric[1].lstrip('0') in ids):
+            if numeric and (numeric[1] in private_ids or numeric[1].lstrip('0') in private_ids):
                 if token in public_numbers:
                     exempt['public identifier occurrences'] += 1
                 else:
                     failures[filename + ': individual associate ID'] += 1
         if re.search(r'\bFELON|EXCLU(?:DED|SION) FROM (?:MEDICARE|MEDICAID|FEDERAL|PARTICIPATION)|\bDEBARR|SUSPEN(?:DED|SION) FROM (?:MEDICARE|MEDICAID|FEDERAL|PARTICIPATION)|\bCONVICT|\(a\)\s*\(0?[23]\)', value, re.I):
             failures[filename + ': restricted ground text'] += 1
+    return scan, exempt, failures
+
+
+def check_site(root):
+    started = time.monotonic()
+    built = root / 'site/dist'
+    helpers = runpy.run_path(str(root / 'scripts/site_tables.py'))
+    scan, exempt, failures = privacy_scanner(root, helpers)
     html = (built / 'index.html').read_text()
     match = re.search(r'const DATA = "data/([a-f0-9]{20})/"', html)
     assert match, 'Missing content-versioned data path; rebuild the site'
@@ -90,13 +97,12 @@ def check_site(root):
     assert all('people' not in g and 's' not in g for g in index['groups'])
     search = json.loads((dist / 'search.json').read_text())
     assert set(search) == {str(g['id']) for g in index['groups']}
-    paths = json.loads((dist / 'path-edges.json').read_text())
-    assert 's' not in paths['cat'], 'Same-name path edge published'
-    del paths, search
+    del search
     assert 'immutable' in (built / '_headers').read_text()
     assert 'X-Robots-Tag: noindex, nofollow, noarchive' in (built / '_headers').read_text()
-    for tag in re.findall(r'<script src="([^"]+)"', html):
-        assert match[1] in tag and (built / tag).is_file(), 'Missing versioned JS: ' + tag
+    for tag in re.findall(r'<(?:script src|link rel="stylesheet" href)="([^"]+)"', html):
+        assert match[1] in tag and (built / tag).is_file(), 'Missing versioned asset: ' + tag
+        assert "/" + tag in (built / "_headers").read_text(), "Missing immutable cache rule"
     agencies = json.loads((dist / 'agencies.json').read_text())
     assert len({n['id'] for n in agencies}) == len(agencies), 'Duplicate agency enrollment'
     assert json.loads((dist / 'agencies-first.json').read_text()) == agencies[:100]
@@ -121,10 +127,79 @@ def check_site(root):
             assert n['paid'] >= 0, 'Negative payment'
     for n in agencies:
         check_node(n)
-    metrics = json.loads((dist / 'metrics.json').read_text())
-    assert all(r.get('k') != 'hha' or not any(k in r for k in ('ind', 'ind_na', 'bldg_n')) for r in metrics.values())
-    assert set(metrics) <= {n.get('ccn') for n in agencies}
-    del metrics, agencies
+    by_id = {n['id']:n for n in agencies}
+    tables = json.loads((dist / "tables.json").read_text())
+    assert helpers["payment_summary"](agencies) == tables["payments"]
+    assert tables["count"] == len(agencies)
+    assert all(n.get("revision") for n in agencies)
+    for n in agencies:
+        for prior in n.get("prior", []):
+            assert set(prior) <= {"f", "name", "dba", "kind", "ccn", "npi", "city", "state"}
+            assert not prior.get("ccn") or prior["ccn"] not in suppressed
+    def check_totals(g, ids):
+        actual = helpers["payment_summary"](by_id[eid] for eid in set(ids))
+        assert actual["paid_providers"] == g["paid_providers"] and actual["paid"] == g.get("paid"), "Repeated payment"
+    groups = {str(g["id"]): g for g in index["groups"]}
+    addresses = {r["id"]: r for r in json.loads((dist / "addresses.json").read_text())}
+    by_identifier = defaultdict(set)
+    for n in agencies:
+        for record in [n, *n.get("prior", [])]:
+            for key in ("npi", "ccn"):
+                if record.get(key):
+                    by_identifier[record[key].upper()].add(n["id"])
+    for path in (dist / "i").glob("*.json"):
+        for key, ids in json.loads(path.read_text()).items():
+            assert set(ids) == by_identifier.pop(key) and len(ids) == len(set(ids))
+    assert not by_identifier
+    enrollment_ids = set()
+    for path in (dist / "u").glob("*.json"):
+        for eid, row in json.loads(path.read_text()).items():
+            assert row == by_id[eid]
+            enrollment_ids.add(eid)
+    assert enrollment_ids == set(by_id)
+    release_pairs = {ds: set(helpers["release_pairs"](index["files"], ds)) for ds in {f["ds"] for f in index["files"]}}
+    event_count = 0
+    for before, after in tables["pairs"]:
+        pair = json.loads((dist / "changes" / ((before or "extract") + "_" + after + ".json")).read_text())
+        for event in pair["events"]:
+            assert event["before"] == before and event["release"] == after
+            assert event["id"] in by_id and pair["agencies"][event["id"]]["revision"]
+            if before:
+                assert (before, after) in release_pairs[event["ds"]]
+            if event["event"] == "Reported share changed":
+                a, b = [{Decimal(r[1]) for r in event[k] if r[1]} for k in ("old", "new")]
+                assert a and b and a != b, "Empty or formatting-only share change"
+        event_count += len(pair["events"])
+    assert event_count == tables["change_count"]
+    del pair
+    metrics_seen = set()
+    for path in (dist / "m").glob("*.json"):
+        for eid, rec in json.loads(path.read_text()).items():
+            assert rec["k"] == by_id[eid]["kind"]
+            assert rec["k"] != "hha" or not set(rec).intersection(("ind", "ind_na", "bldg_n"))
+            assert not set(rec.get("ind", [])) & set(rec.get("ind_na", []))
+            assert rec.get("ind", []) == by_id[eid].get("flags", [])
+            assert len(rec.get("ind_na", [])) == by_id[eid].get("unassessed", 0)
+            metrics_seen.add(eid)
+    assert metrics_seen == set(by_id)
+    paths = json.loads((dist / "path-names.json").read_text())
+    assert {k for k, kind in zip(paths["ids"], paths["kinds"]) if kind in "hH"} == set(by_id)
+    path_data = json.loads((dist / "path-edges.json").read_text())
+    assert len(path_data["edges"]) == len(path_data["strong"]) * 4 == len(path_data["seen"]) * 4
+    assert all(strong & seen == strong for strong, seen in zip(path_data["strong"], path_data["seen"]))
+    assert path_data["releases"] == index["releases"]
+    assert 's' not in path_data['cat'], 'Same-name path edge published'
+    edges, ids = path_data["edges"], paths["ids"]
+    path_index = defaultdict(dict)
+    for i in range(len(path_data["seen"])):
+        party, enrollment, group, k = edges[4*i:4*i+4]
+        gid = str(group) if group else "solo-" + ids[enrollment]
+        assert k not in path_index[gid], "Ambiguous path step"
+        path_index[gid][k] = i
+    bits = {d: 1 << i for i, d in enumerate(index["releases"])}
+    def mask(files):
+        return sum({bits[index["files"][i]["rel"]] for i in files})
+    del paths, agencies
     counts = Counter()
     files = [f for f in built.rglob('*') if f.is_file()]
     assert len(files) < 20_000, 'Cloudflare file limit'
@@ -136,6 +211,17 @@ def check_site(root):
             value = json.loads(f.read_text())
             for text in strings(value):
                 scan(text, filename)
+            if f.parent == dist / 'a':
+                for key, rows in value.items():
+                    address = addresses.pop(key)
+                    tenants = {r["id"] for r in rows}
+                    assert address["ever"] == len(tenants)
+                    check_totals(address, tenants)
+                    occupied = defaultdict(set)
+                    for r in rows:
+                        for i in r["files"]:
+                            occupied[index["files"][i]["rel"]].add(r["id"])
+                    assert address["overlap"] == sorted(d for d, enrs in occupied.items() if len(enrs) > 1)
             if f.parent == dist / 'g':
                 records = json.loads((dist / 'r' / f.name).read_text())
                 for gid, graph in value.items():
@@ -144,7 +230,17 @@ def check_site(root):
                     byid = {n['id']: n for n in graph['nodes']}
                     for n in graph['nodes']:
                         check_node(n)
-                    for e, recs in zip(graph['edges'], rs):
+                    if gid in groups:
+                        check_totals(groups.pop(gid), (eid for eid in byid if eid in by_id))
+                    mapping = path_index.pop(gid, {})
+                    assert len(mapping) == len(rs)
+                    for k, (e, recs) in enumerate(zip(graph['edges'], rs)):
+                        i = mapping[k]
+                        assert ids[edges[4*i]] == e["from"].split("@")[0] and ids[edges[4*i+1]] == e["to"]
+                        assert path_data["seen"][i] == mask(e["fs"])
+                        strong_mask = 0 if e.get("weak") else mask(
+                            f for r in recs if r.get("addr") or r.get("code") in ("34", "35", "38", "43") for f in r["f"])
+                        assert path_data["strong"][i] == strong_mask, "Incorrect dated path membership"
                         assert e['from'] in byid and e['to'] in byid
                         assert e['cat'] != 'samename' and 'recs' not in e
                         assert e['fs'] == sorted({i for r in recs for i in r['f']}), 'Release membership'
@@ -157,6 +253,8 @@ def check_site(root):
             text = f.read_text()
             scan(re.sub(r'<[^>]+>', ' ', text) if f.suffix == '.html' else text, filename)
         counts['bytes'] += f.stat().st_size
+    assert not path_index and not groups and not addresses, "Incomplete published data"
+    counts.update(enrollments=len(by_id), changes=event_count)
     report = [f'# Site publication check', str(dict(counts)), f'Allowlist occurrences: {dict(exempt)}',
               f'Publication failures: {sum(failures.values())}']
     report += [f'- {key}: {count}' for key, count in failures.items()]
@@ -168,4 +266,4 @@ def check_site(root):
 
 
 if __name__ == '__main__':
-    check_site(Path(__file__).resolve().parent.parent)
+    check_site(Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent)

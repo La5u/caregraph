@@ -56,9 +56,9 @@ indicator_path = root / "data/derived/indicators.json"
 if not indicator_path.is_file():
     raise SystemExit("Missing data/derived/indicators.json; run scripts/build_indicators.py first")
 indicators = json.loads(indicator_path.read_text())
-for field in ("agencies", "metrics", "indicators"):
+for field in ("agencies", "metrics", "indicators", "filings"):
     if not isinstance(indicators.get(field), dict):
-        raise SystemExit("Invalid indicators.json: missing " + field)
+        raise SystemExit("Re-run build_indicators.py. Missing " + field)
 graph = runpy.run_path(str(root / "scripts" / "build_graph.py"), run_name="build_graph")
 data = graph["data"]
 
@@ -68,7 +68,7 @@ ENR_KEEP = ["id", "kind", "name", "dba", "state", "city", "ccn", "address", "fir
 OTHER_KEEP = ["id", "kind", "name", "group", "weak", "weak_reason", "n_enrollments", "n_here", "building",
               "other_networks", "virtual", "merged", "multitenant"]
 EDGE_KEEP = ["from", "to", "roles", "cat", "first", "last", "pct", "weak", "recs"]
-GROUP_KEEP = ["id", "n", "n_hospice", "n_hha", "paid", "states", "n_revoked", "n_affil", "n_gone"]
+GROUP_KEEP = ["id", "n", "n_hospice", "n_hha", "paid", "paid_providers", "states", "n_revoked", "n_affil", "n_gone"]
 
 
 def pick(d, keys):
@@ -97,7 +97,7 @@ for e in data["edges"]:
         continue
     edges[group_of[e["to"]]].append(pick(e, EDGE_KEEP))
 groups, releases, sources = data["groups"], data["releases"],data["sources"]
-files = [{k: f[k] for k in ("ds", "rel", "api", "page", "csv")} for f in data["files"]]
+files = [{k: f[k] for k in ("ds", "rel", "api", "page", "csv", "name")} for f in data["files"]]
 ext = {key: next(i for i, f in enumerate(data["files"]) if pat in f["name"])
        for key, pat in (("rev", "Revocation_Extract"), ("pac_hospice", "PACPUF_HOS"), ("pac_hha", "PACPUF_HH_"))}
 # Include every enrollment, plus people listed only on one agency (available through Advanced).
@@ -116,6 +116,7 @@ for (key, eid), link in graph["links"].items():
     raw = {"id": nid, "kind": {"I": "person", "O": "org", "A": "address"}[graph["ntype"][key]],
            "name": graph["names"][key], "group": gid_, "n_enrollments": len(graph["per"][key]), "n_here": 1,
            "building": graph["bldg"].get(key), "virtual": key in graph["virt_addr"],
+           "weak": key in graph["weak"], "weak_reason": graph["weak_reason"].get(key),
            "multitenant": graph["MULTITENANT"].get(key[1:]) if key[0] == "a" else None}
     # Existing shared nodes already have all their edges; these are the previously omitted nodes.
     nodes[gid_].append(pick(raw, OTHER_KEEP)); known[gid_].add(nid)
@@ -140,8 +141,7 @@ if not PRIVATE:
     assert len(set(tokens.values())) == len(tokens), "Public person/entity token collision"
     assert not set(tokens.values()).intersection(graph["enr"]), "Token/enrollment collision"
     public_names = {key: ("Entity " if key in org_keys else "Person ") + token for key, token in tokens.items()}
-    print(f"Person-like organizations tokenized: {len(org_keys)}; sample: " +
-          repr([graph["names"][k] for k in sorted(org_keys)[:10]]))
+    print(f"Person-like organizations tokenized: {len(org_keys)}")
     print("Agency names containing a listed person's full name:", sum(
         any(helpers["contains_name"](n.get(f), name_index) for f in ("name", "dba")) for n in graph["enr"].values()))
     # A type field is not present in every CMS enrollment release. Count only explicit individual classifications.
@@ -216,7 +216,7 @@ if not PRIVATE and suppressed_enr:
     for grp in groups:
         agencies = [n for n in nodes[grp["id"]] if n["kind"] in ("hospice", "hha")]
         grp.update(n=len(agencies), n_hospice=sum(n["kind"] == "hospice" for n in agencies),
-                   n_hha=sum(n["kind"] == "hha" for n in agencies), paid=sum(n.get("paid") or 0 for n in agencies),
+                   n_hha=sum(n["kind"] == "hha" for n in agencies), **helpers["payment_summary"](agencies),
                    states=sorted({n["state"] for n in agencies if n.get("state")}),
                    n_revoked=sum(n.get("status") == "revoked" for n in agencies),
                    n_affil=sum("(a)(19)" in n.get("rev_reason", "").lower() for n in agencies),
@@ -225,14 +225,45 @@ for ns in nodes.values():
     for n in ns:
         if "other_networks" in n:
             n["other_networks"] = [g for g in n["other_networks"] if g in nodes]
-catalog = helpers["make_catalog"](graph, files, group_of, indicators)
-# Metrics are stored once per CCN, rather than repeated in every network and enrollment row.
-public_ccns = {n.get("ccn") for n in graph["enr"].values()}
-catalog["metrics"] = {c: r for c, r in indicators["agencies"].items() if c in public_ccns}
-for c, rec in catalog["metrics"].items():
-    if rec.get("k") == "hha":
-        for field in ("ind", "ind_na", "bldg_n"):
-            rec.pop(field, None)
+# Historical identifiers use the same redaction and suppression rules as the latest filing.
+identity_keys = ("kind", "name", "dba", "state", "city", "ccn", "npi")
+for eid, current in graph["enr"].items():
+    prior = []
+    for identity, indexes in graph["filing_identities"].get(eid, {}).items():
+        row = dict(zip(identity_keys, identity))
+        if not PRIVATE:
+            public_agency_names(row, eid)
+            if row.get("ccn") in suppressed:
+                row["ccn"] = None
+        if any((row.get(k) or "") != (current.get(k) or "") for k in identity_keys):
+            prior.append({**row, "f": sorted(indexes)})
+    if prior:
+        current["prior"] = sorted(prior, key=lambda a: a["f"])
+del graph["filing_identities"]
+hospice_ccns = {n.get("ccn") for n in graph["enr"].values() if n["kind"] == "hospice"}
+for ccn, base, years in helpers["hospice_visit_comparisons"](graph["db"], hospice_ccns):
+    record = indicators["agencies"].setdefault("hospice/" + ccn, {"k": "hospice"})
+    record.update(visit_years=years, peer_year=base)
+calendars = {ds: sorted({f["rel"] for f in files if f["ds"] == ds}) for ds in {f["ds"] for f in files}}
+for gid_, ns in nodes.items():
+    by_eid = defaultdict(list)
+    for e in edges[gid_]:
+        by_eid[e["to"]].append(e)
+    for n in ns:
+        if n["kind"] not in ("hospice", "hha"):
+            continue
+        row = graph["enr"][n["id"]]
+        if row.get("prior"):
+            n["prior"] = row["prior"]
+        row["revision"] = helpers["evidence_revision"](
+            n, by_eid[n["id"]], files, calendars, helpers["metric_record"](indicators, row))
+catalog = helpers["make_catalog"](graph, files, group_of, indicators, None if PRIVATE else tokens)
+for row in catalog["agencies"]:
+    catalog["u/" + row["id"]] = row
+    # Keep exact lookups cheap and retain identifiers from earlier filings.
+    for value in sorted({item.get(k) for item in [row, *row.get("prior", [])] for k in ("ccn", "npi") if item.get(k)}):
+        catalog.setdefault("i/" + value.upper(), []).append(row["id"])
+del indicators
 if not PRIVATE:
     del secret, tokens, public_names, name_index, individual_ids, org_names, individual_orgs, private_keys
 
@@ -246,13 +277,14 @@ assert PRIVATE == (dist.parent.name == "private") and PRIVATE != (dist.parent.na
 if dist.exists():
     shutil.rmtree(dist)
 payload = dist / "data" / "pending"
-for folder in ("g", "r", "a"):
+bucketed = ("g", "r", "a", "m", "u", "i")
+for folder in (*bucketed, "changes"):
     (payload / folder).mkdir(parents=True)
 
 shards = defaultdict(dict)
 def write_json(path, value):
     # Bound file count: tiny per-agency graphs/records and address details used to produce thousands of files.
-    if path.parent.name in ("g", "r", "a"):
+    if path.parent.name in bucketed:
         shards[(path.parent.name, helpers["shard_key"](path.stem))][path.stem] = value
     else:
         path.write_text(json.dumps(value, default=str, separators=(",", ":")))
@@ -344,6 +376,12 @@ cores = {i: core_of(ns, edges[i]) for i, ns in nodes.items()}
 xys = {i: vis_layout(len(c), p) for i, (c, p) in cores.items()}
 
 index, searches = [], {}
+release_bit = {r: 1 << i for i, r in enumerate(releases)}
+assert len(releases) <= 31, "Extend the browser release bitset for longer calendars"
+def mask(indexes):
+    return sum({release_bit[files[i]["rel"]] for i in indexes})
+
+pseen, pstrong = [], []
 for i, ns in nodes.items():
     place(ns, edges[i], cores[i][0], xys[i])
     records = []
@@ -352,13 +390,18 @@ for i, ns in nodes.items():
         records.append(recs)
         # Exact release membership remains available without downloading source records.
         e["fs"] = sorted({f for r in recs for f in r["f"]})
+        pseen.append(mask(e["fs"]))
+        pstrong.append(0 if e.get("weak") else mask(
+            f for r in recs if r.get("addr") or r.get("code") in ("34", "35", "38", "43") for f in r["f"]))
     write_json(payload / "g" / f"{i}.json", {"nodes": ns, "edges": edges[i]})
     write_json(payload / "r" / f"{i}.json", records)
 for grp in groups:
     i = grp["id"]; ns = nodes[i]
-    search = " ".join(sorted({str(n.get(k)) for n in ns for k in ("name", "dba", "city", "ccn", "id") if n.get(k)}
-                             | {a for n in ns for a in alt_names(n)}))
-    searches[i] = search.upper()
+    # Keep fields separate. A match across the end of one name and the beginning
+    # of another would manufacture a relationship and can resemble a person name.
+    terms = {str(n[k]).upper() for item in ns for n in [item, *item.get("prior", [])]
+             for k in ("name", "dba", "city", "state", "ccn", "npi", "id") if n.get(k)}
+    searches[i] = sorted(terms | {a.upper() for n in ns for a in alt_names(n)})
     index.append({**pick(grp, GROUP_KEEP), "n_people": sum(n["kind"] == "person" for n in ns), "n_orgs": sum(n["kind"] == "org" for n in ns)})
 write_json(payload / "search.json", searches)
 # Path finder names load on typing, adjacency loads only on Find: one node per enrollment / CMS associate ID /
@@ -366,9 +409,9 @@ write_json(payload / "search.json", searches)
 # network and position in that network's file, so a path step can open the exact link.
 CATS = {"owner": "o", "control": "c", "officer": "f", "manager": "m", "address": "a", "other": "x"}
 pkey, pnames, pkinds, psearch, psub, pedges, pcat, pweak = {}, [], [], [], [], [], [], []
-for grp in groups:
-    gid_ = grp["id"]
-    byid = {n["id"]: n for n in nodes[gid_]}
+# Match the iteration order of pseen/pstrong above. A zero group denotes solo-<enrollment>.
+for gid_, ns in nodes.items():
+    byid = {n["id"]: n for n in ns}
     for k, e in enumerate(edges[gid_]):
         ends = []
         for nid in (e["from"], e["to"]):
@@ -380,20 +423,26 @@ for grp in groups:
                 psub.append(" ".join(filter(None, [n.get("city"), n.get("state")])) if n["kind"] in ("hospice", "hha")
                             else "")
                 pkinds.append({"hospice": "h", "hha": "H", "person": "p", "org": "o", "address": "a"}[n["kind"]])
-                psearch.append(" ".join([str(n[f]) for f in ("name", "dba", "city", "state", "ccn") if n.get(f)] + alt_names(n)).upper()
-                               + (" " + key if n["kind"] in ("hospice", "hha") else ""))
+                terms = {str(row[f]).upper() for row in [n, *n.get("prior", [])]
+                         for f in ("name", "dba", "city", "state", "ccn", "npi") if row.get(f)}
+                terms.discard(pnames[-1].upper())
+                psearch.append(sorted(terms) if n["kind"] in ("hospice", "hha") else None)
             ends.append(pkey[key])
-        pedges += [ends[0], ends[1], gid_, k]
+        pedges += [ends[0], ends[1], gid_ if isinstance(gid_, int) else 0, k]
         pcat.append(CATS.get(e["cat"], "x"))
         pweak.append("1" if e.get("weak") else "0")
-write_json(payload / "path-names.json", {"names": pnames, "sub": psub, "kinds": "".join(pkinds), "search": psearch})
-write_json(payload / "path-edges.json", {"edges": pedges, "cat": "".join(pcat), "weak": "".join(pweak)})
+write_json(payload / "path-names.json", {"ids": list(pkey), "names": pnames, "sub": psub, "kinds": "".join(pkinds), "search": psearch})
+write_json(payload / "path-edges.json", {"edges": pedges, "cat": "".join(pcat), "weak": "".join(pweak),
+                                        "seen": pseen, "strong": pstrong, "releases": releases})
 write_json(payload / "index.json", {"groups": index, "releases": releases, "sources": sources, "files": files, "ext": ext})
 for (folder, bucket), values in shards.items():
     (payload / folder / (bucket + ".json")).write_text(json.dumps(values, default=str, separators=(",", ":")))
 del shards
 # Hash every published data byte and runtime source: a new version invalidates data and JS together.
-runtime = ("index.html", "about.html", "renderer.js", "graph_logic.js", "tables.js", "case.js", "_headers", "robots.txt")
+assets = ("graph_logic.js", "renderer.js", "tables.js", "case.js", "evidence.js", "workspace.js", "research.css")
+runtime = ("index.html", "about.html", *assets, "_headers", "robots.txt")
+if (root / "site/favicon.svg").exists():
+    runtime += ("favicon.svg",)
 hash_ = hashlib.sha256()
 for f in sorted(payload.rglob("*.json")):
     hash_.update(str(f.relative_to(payload)).encode()); hash_.update(f.read_bytes())
@@ -419,16 +468,16 @@ if PRIVATE:   # data-private on <body> makes the page drop its "pseudonymized" w
     (dist / "PRIVATE_DO_NOT_DEPLOY.txt").write_text("Private CareGraph build with real names (scripts/build_site.py --private).\n"
                                                     "Local investigation use only: never deploy, upload or copy to the public repo.\n")
 # Cloudflare rules match actual hashed JS paths (query-string rules do not select cache headers).
-for name in ("renderer.js", "graph_logic.js", "tables.js", "case.js"):
-    (dist / f"{name[:-3]}.{version}.js").write_text((root / "site" / name).read_text())
-    (dist / name).unlink()
+for name in assets:
+    file = dist / name
+    file.rename(file.with_name(f"{file.stem}.{version}{file.suffix}"))
 published = [f for f in dist.rglob("*") if f.is_file()]
 assert len(published) < 20_000, "Cloudflare Pages: too many files"
 assert all(f.stat().st_size <= 25 * 1024 * 1024 for f in published), "Cloudflare Pages: file exceeds 25 MiB"
 size = sum(f.stat().st_size for f in published)
 print(f"{dist}: {len(index)} networks, version {version}, {size / 1e6:.1f} MB total")
 # These are exactly the default Agencies route's resources, including its first 100 rows.
-initial = [dist / "index.html", *(dist / f"{n}.{version}.js" for n in ("graph_logic", "renderer", "tables", "case")),
+initial = [dist / "index.html", *(dist / f"{Path(n).stem}.{version}{Path(n).suffix}" for n in assets),
            dist / "data" / version / "tables.json", dist / "data" / version / "agencies-first.json"]
 try:
     import brotli

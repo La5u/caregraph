@@ -8,6 +8,14 @@
   Cache-Control: public, max-age=31536000, immutable
 /tables.__VERSION__.js
   Cache-Control: public, max-age=31536000, immutable
+/case.__VERSION__.js
+  Cache-Control: public, max-age=31536000, immutable
+/workspace.__VERSION__.js
+  Cache-Control: public, max-age=31536000, immutable
+/evidence.__VERSION__.js
+  Cache-Control: public, max-age=31536000, immutable
+/research.__VERSION__.css
+  Cache-Control: public, max-age=31536000, immutable
 /index.html
   Cache-Control: no-cache
 /

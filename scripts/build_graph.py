@@ -29,6 +29,7 @@ import functools
 import glob
 import json
 import re
+import runpy
 import sys
 import datetime as dt
 from collections import defaultdict
@@ -101,19 +102,23 @@ def rolecat(code):
 
 # ---------- enrollments ----------
 enr = {}
+# Keep identities by source file so a later name, NPI or CCN cannot stand in for an older filing.
+filing_identities = defaultdict(lambda: defaultdict(set))
 for e, name, dba, st, city, ccn, a1, a2, npi, snap in db.execute("""
         SELECT "ENROLLMENT ID", "ORGANIZATION NAME", "DOING BUSINESS AS NAME", STATE, CITY, CCN,
-               "ADDRESS LINE 1", "ADDRESS LINE 2", NPI, snapshot FROM hist_hospice_enrollments ORDER BY snapshot""").fetchall():
+               "ADDRESS LINE 1", "ADDRESS LINE 2", NPI, snapshot FROM hist_hospice_enrollments ORDER BY snapshot, 1""").fetchall():
     r = rel(snap)
     x = enr.setdefault(e, {"id": e, "kind": "hospice", "first_seen": r, "ef": []})
+    filing_identities[e]["hospice", name, dba, st, city, ccn, npi].add(fidx(snap))
     x.update(name=name, dba=dba, state=st, city=city, ccn=ccn, address=" ".join(filter(None, [a1, a2])), last_seen=r,
              npi=npi or x.get("npi"))
     if fidx(snap) not in x["ef"]: x["ef"].append(fidx(snap))
 for e, name, dba, st, city, ccn, a1, a2, npi, snap in db.execute("""
         SELECT "ENROLLMENT ID", "ORGANIZATION NAME", "DOING BUSINESS AS NAME", STATE, CITY, CCN,
-               "ADDRESS LINE 1", "ADDRESS LINE 2", NPI, snapshot FROM hist_hha_enrollments ORDER BY snapshot""").fetchall():
+               "ADDRESS LINE 1", "ADDRESS LINE 2", NPI, snapshot FROM hist_hha_enrollments ORDER BY snapshot, 1""").fetchall():
     r = rel(snap)
     x = enr.setdefault(e, {"id": e, "kind": "hha", "first_seen": r, "ef": []})
+    filing_identities[e]["hha", name, dba, st, city, ccn, npi].add(fidx(snap))
     if x["kind"] == "hospice":   # listed in the HHA files before CMS moved it to the hospice files: keep the newer hospice row
         x["first_seen"] = min(x["first_seen"], r)
     else:
@@ -141,6 +146,7 @@ with open(root / "data/raw/cms_revoked/Revocation_Extract_2026.10.21.csv", encod
 # ---------- people/org listings (all releases) ----------
 links = {}      # (node, enrollment) -> {roles, first, last, pct, src}
 names, ntype, pname = {}, {}, {}
+latest_name = {}
 latest_listed = defaultdict(set)   # enrollment -> node ids in 2026-09-29 owner file
 
 
@@ -152,25 +158,30 @@ def add(node, e, role, code, r, pct, src, ename, otype, nm, first_last, fname, a
     x = links.get(k)
     if x is None:
         x = links[k] = {"roles": set(), "cats": set(), "first": r, "last": r, "pct": pct, "src": src, "recs": {}}
-    x["recs"].setdefault((aid, code, role, pct if pct and pct.strip("0.") else None, iso(assoc), " ".join((full or nm).upper().split())),
+    x["recs"].setdefault((aid, code, role, pct.strip() if pct else None, iso(assoc), " ".join((full or nm).upper().split())),
                          []).append(FIDX[fname])
     if mid and mid.strip(): mids[node].add(mid.strip().upper().rstrip("."))
     x["roles"].add(role.replace("CORPORATE ", "").replace("W-2 MANAGING EMPLOYEE", "MANAGING EMPLOYEE (W-2)"))
     x["cats"].add(rolecat(code))
     if r < x["first"]: x["first"] = r
     if r >= x["last"]: x["last"], x["pct"] = r, pct or x["pct"]
-    names[node], ntype[node] = nm, otype
-    if first_last: pname[node] = first_last
+    # Both owner datasets can list the same associate. An unordered scan used to change
+    # merge keys (and thus alerts) between builds. Prefer the latest nonempty spelling.
+    rank = (bool(nm), r, nm, first_last or "")
+    if node not in latest_name or rank > latest_name[node]:
+        latest_name[node] = rank
+        names[node], ntype[node] = nm, otype
+        if first_last: pname[node] = first_last
     if r == LATEST: latest_listed[e].add(node)
     if e not in enr:
         enr[e] = {"id": e, "kind": "hospice" if src == SRC_HOS else "hha", "name": ename, "state": None}
 
 
-q = """SELECT "ENROLLMENT ID", "ORGANIZATION NAME", "ASSOCIATE ID - OWNER", "TYPE - OWNER",
+q = """SELECT snapshot, "ENROLLMENT ID", "ORGANIZATION NAME", "ASSOCIATE ID - OWNER", "TYPE - OWNER",
               "ROLE CODE - OWNER", "ROLE TEXT - OWNER", "FIRST NAME - OWNER", "LAST NAME - OWNER", "MIDDLE NAME - OWNER",
-              "ORGANIZATION NAME - OWNER", "PERCENTAGE OWNERSHIP", "ASSOCIATION DATE - OWNER", snapshot
-       FROM hist_hospice_owners"""
-for e, ename, raw, t, code, role, fn, ln, mn, on, pct, assoc, snap in db.execute(q).fetchall():
+              "ORGANIZATION NAME - OWNER", "PERCENTAGE OWNERSHIP", "ASSOCIATION DATE - OWNER"
+       FROM hist_hospice_owners ORDER BY ALL"""
+for snap, e, ename, raw, t, code, role, fn, ln, mn, on, pct, assoc in db.execute(q).fetchall():
     a = (raw or "").lstrip("0")
     if not a: continue
     nm = (on or f"{fn or ''} {ln or ''}").strip()
@@ -195,6 +206,7 @@ for f in sorted(glob.glob(str(root / "data/raw/hist_hha_owners/*.csv"))):
                 row["ASSOCIATE ID - OWNER"], row.get("ASSOCIATION DATE - OWNER"),
                 row.get("ORGANIZATION NAME - OWNER") or " ".join(filter(None, (fn, row.get("MIDDLE NAME - OWNER"), ln))),
                 row.get("MIDDLE NAME - OWNER"))
+del latest_name
 for x in links.values():
     x["src"] = f'{x["src"]} {x["first"]}..{x["last"]}'
 
@@ -218,7 +230,7 @@ for n, e in links: enr_of[n].add(e)
 same = defaultdict(list)
 for n in enr_of:
     if n[0] == "p" and pname.get(n, "").strip(): same["p" + pname[n]].append(n)
-    elif n[0] == "o": same["o" + org_key(names[n])].append(n)
+    elif n[0] == "o" and (key := org_key(names[n])): same["o" + key].append(n)
 merge_to, merged_ids, same_agency_other = {}, defaultdict(list), {}
 for k, ids in same.items():
     if len(ids) < 2: continue
@@ -270,19 +282,22 @@ if __name__ == "build_graph":
 
 # ---------- addresses (hospice and HHA enrollment history) ----------
 addr_links = {}
-for akey, label, e, snap, virt, raw in db.execute(r"""
+for akey, e, virt, raw in db.execute(r"""
         WITH a AS (
           SELECT "ENROLLMENT ID" e, "ADDRESS LINE 1" a1, "ADDRESS LINE 2" a2, "ZIP CODE" z, CITY c, STATE s, snapshot FROM hist_hospice_enrollments
           UNION ALL SELECT "ENROLLMENT ID", "ADDRESS LINE 1", "ADDRESS LINE 2", "ZIP CODE", CITY, STATE, snapshot FROM hist_hha_enrollments),
         b AS (SELECT *, regexp_matches(upper(a1 || ' ' || coalesce(a2, '')), '\b(OFFICE|OFC|OFF)\s*#?\s*\d+\b') OR upper(a1) LIKE '8925 S PECOS%' AS virt,
                      regexp_replace(upper(a1), '\b(OFFICE|OFC|OFF)\s*#?\s*\d+\b', '', 'g') a1s,
                      nullif(trim(regexp_replace(upper(coalesce(a2, '')), '\b(OFFICE|OFC|OFF)\s*#?\s*\d+\b', '', 'g')), '') a2s FROM a)
-        SELECT addr_key_of(a1s, a2s, z), any_value(trim(concat_ws(' ', a1s, a2s)) || ', ' || upper(c) || ' ' || s), e, list(snapshot), bool_or(virt),
-               list([snapshot, concat_ws(' ', a1, a2) || ', ' || concat_ws(' ', c, s, z)])
-        FROM b WHERE a1 IS NOT NULL AND addr_key_of(a1s, a2s, z) IS NOT NULL GROUP BY 1, 3""").fetchall():
-    rs = sorted(rel(s) for s in snap)
+        SELECT addr_key_of(a1s, a2s, z), e, bool_or(virt),
+               list([snapshot, concat_ws(' ', a1, a2) || ', ' || concat_ws(' ', c, s, z),
+                     trim(concat_ws(' ', a1s, a2s)) || ', ' || concat_ws(' ', upper(c), s)])
+        FROM b WHERE a1 IS NOT NULL AND addr_key_of(a1s, a2s, z) IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2""").fetchall():
+    # Keep every original spelling. Pick the latest display label and a stable order for citations.
+    rs = sorted(rel(sn) for sn, _, _ in raw)
+    label = max((rel(sn), display) for sn, _, display in raw)[1]
     recs = {}
-    for sn, line in raw: recs.setdefault(line, []).append(fidx(sn))
+    for sn, line, _ in sorted(raw): recs.setdefault(line, []).append(fidx(sn))
     addr_links[("a" + akey, e)] = {"first": rs[0], "last": rs[-1], "label": label, "virt": virt, "recs": recs}
 virt_addr = {n for (n, e), x in addr_links.items() if x["virt"]}
 # Whole buildings: a node per building whose agencies use two or more different suites (or suite and no suite), linking
@@ -296,7 +311,7 @@ for b, units in fam.items():
     agencies = {e for u in units.values() for e in u}
     if len(units) < 2 or len(agencies) < 2: continue
     n = f"a{b} *"
-    city = next(iter(next(iter(units.values())).values()))["label"].rsplit(", ", 1)[-1]
+    city = max((x["last"], x["label"]) for unit in units.values() for x in unit.values())[1].rsplit(", ", 1)[-1]
     suite_fam[n] = sorted(units)
     bldg[n] = {"agencies": len(agencies), "suites": len(units)}
     names[n] = f"{b.rsplit(' ', 1)[0]}, {city}"
@@ -312,8 +327,10 @@ print(f"{len(suite_fam)} buildings with agencies in two or more suites")
 addr_enr = defaultdict(set)
 for (n, e), x in addr_links.items():
     addr_enr[n].add(e)
-    if n not in suite_fam: names[n] = x["label"]
     ntype[n] = "A"
+for n, ids in addr_enr.items():
+    if n not in suite_fam:
+        names[n] = max((x["last"], x["label"]) for x in (addr_links[n, e] for e in ids))[1]
 for (n, e), x in addr_links.items():
     links[(n, e)] = {"roles": {f"practice address, suite {x['unit']}" if n in suite_fam else "practice address"}, "cats": {"address"}, "first": x["first"], "last": x["last"],
                      "pct": None, "src": f"{SRC_ENR} {x['first']}..{x['last']}", "recs": x["recs"]}
@@ -378,15 +395,15 @@ def find(x):
 
 joins = {(n, e) for (n, e), x in links.items() if n not in weak and len(per[n]) > 1 and x["cats"] & {"owner", "control"}}
 for n, e in joins: parent[find(n)] = find(e)
-# A shared practice address joins two agencies only if CMS lists both there in overlapping release ranges: a later
+# A shared practice address joins two agencies only if CMS lists both there in the same release: a later
 # tenant of the same suite is drawn at the address but does not join the earlier one's network.
 for n, es in per.items():
     if n[0] != "a" or n in weak or len(es) < 2: continue
     es = sorted(es)
-    span = {e: (addr_links[(n, e)]["first"], addr_links[(n, e)]["last"]) for e in es}
+    seen = {e: {CMS_FILES[FILES[i]]["rel"] for fs in addr_links[n, e]["recs"].values() for i in fs} for e in es}
     for i, a in enumerate(es):
         for b in es[i + 1:]:
-            if span[a][0] <= span[b][1] and span[b][0] <= span[a][1]:
+            if seen[a] & seen[b]:
                 joins |= {(n, a), (n, b)}
                 parent[find(a)] = find(b)
 members = defaultdict(set)
@@ -497,29 +514,32 @@ for a, b in samename_pairs:
                 edges.append({"from": i, "to": j, "cat": "samename", "roles": ["same name, different CMS ID (unconfirmed)"],
                               "first": None, "last": None, "weak": True, "src": "name comparison only"})
 
+payment_summary = runpy.run_path(str(root / "scripts" / "site_tables.py"))["payment_summary"]
 groups = []
 for g in order:
     es = [enr[e] for e in keep[g]]
     groups.append({"id": gid[g], "n": len(es), "n_hospice": sum(e["kind"] == "hospice" for e in es),
-                   "n_hha": sum(e["kind"] == "hha" for e in es), "paid": sum(e["paid"] or 0 for e in es),
+                   "n_hha": sum(e["kind"] == "hha" for e in es), **payment_summary(es),
                    "states": sorted({e["state"] for e in es if e.get("state")}),
                    "n_revoked": sum(e["status"] == "revoked" for e in es),
                    "n_affil": sum(e.get("rev_cat") == "affiliation" for e in es),
                    "n_carrier": sum(bool(e.get("carrier")) for e in es),
                    "n_gone": sum(e["status"].startswith("not in") for e in es)})
-releases = sorted({x["first"] for x in links.values()} | {x["last"] for x in links.values()})
+releases = sorted({f["rel"] for f in CMS_FILES.values() if "Owners" in f["ds"] or "Enrollments" in f["ds"]})
 data = {"nodes": list(nodes.values()), "edges": edges, "samename_pairs": samename_pairs, "groups": groups, "releases": releases,
         "files": [{"name": f, **CMS_FILES[f]} for f in FILES],
         "sources": [f"{SRC_HOS} / {SRC_HHA} releases {releases[0]}..{releases[-1]}", SRC_ENR, SRC_REV,
                     "CMS PAC PUF Hospice and HHA 2024"]}
-vendor = root / "scripts" / "vendor" / "vis-network-9.1.2.min.js"  # vis-network 9.1.2 (Apache-2.0 / MIT)
-html = (root / "scripts" / "graph_template.html").read_text()
-html = html.replace("__VIS__", vendor.read_text().replace("</script", "<\\/script"))
-slim = {**data, "edges": [{k: v for k, v in e.items() if k != "recs"} for e in edges]}   # graph.html keeps its old size
-html = html.replace("__DATA__", json.dumps(slim, default=str).replace("</", "<\\/"))
-out = root / "out" / "graph.html"
-out.write_text(html)
-sizes = sorted((g["n"] for g in groups), reverse=True)
-print(f"{out}: {len(nodes)} nodes, {len(edges)} edges, {len(groups)} networks; largest {sizes[:8]}; "
-      f"{sum(g['n_revoked'] for g in groups)} revoked, {sum(g['n_carrier'] for g in groups)} carriers; {len(weak)} weak nodes; "
-      f"{len(html) / 1e6:.1f} MB")
+# The optional legacy real-name HTML is never a side effect of the public builder.
+if __name__ == "__main__":
+    vendor = root / "scripts" / "vendor" / "vis-network-9.1.2.min.js"  # vis-network 9.1.2 (Apache-2.0 / MIT)
+    html = (root / "scripts" / "graph_template.html").read_text()
+    html = html.replace("__VIS__", vendor.read_text().replace("</script", "<\\/script"))
+    slim = {**data, "edges": [{k: v for k, v in e.items() if k != "recs"} for e in edges]}   # graph.html keeps its old size
+    html = html.replace("__DATA__", json.dumps(slim, default=str).replace("</", "<\\/"))
+    out = root / "out" / "graph.html"
+    out.write_text(html)
+    sizes = sorted((g["n"] for g in groups), reverse=True)
+    print(f"{out}: {len(nodes)} nodes, {len(edges)} edges, {len(groups)} networks; largest {sizes[:8]}; "
+          f"{sum(g['n_revoked'] for g in groups)} revoked, {sum(g['n_carrier'] for g in groups)} carriers; {len(weak)} weak nodes; "
+          f"{len(html) / 1e6:.1f} MB")

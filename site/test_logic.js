@@ -1,6 +1,7 @@
 "use strict";
 const assert = require("node:assert/strict");
-const {defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
+const {identityAt, datedPath,projectEdge,paymentSummary,countedPayment,historyOnly,enrollmentMatch,linkDates,
+  sharedDates,groupChanges,publicId,groupFor,defaultNetwork, shardKey, shardPath, apiUrl, enrollmentUrl, recordUrl, revocationUrl, paymentsUrl, careCompareUrl, nppesUrl,
   datasetUrl, latestFile, latestRecord, separateDots, buildAdjacency, shortestPath, matchNames, compareTableValues, csvRows, edgeInRelease, timelineDateKey, ringPositions, nodeMarkdown} = require("./graph_logic.js");
 
 const groups = [{id: 1, n: 90}, {id: 12, n: 40}, {id: 2, n: 40}, {id: 3, n: 20}];
@@ -69,7 +70,7 @@ assert.equal(separateDots(points, 12), false);
 assert.equal(separateDots([], 12), false);
 
 const paths = {names: ["JOHN SMITH JR", "JOHN SMITH", "A JOHN SMITH", "JOHN SMITH", "ISOLATED", "OFFICER"],
-  kinds: "ppppop", search: ["JOHN SMITH JR TX", "JOHN SMITH 123", "A JOHN SMITH CA", "JOHN SMITH 456", "ISOLATED", "OFFICER"],
+  kinds: "ppppop", search: [["TX"], ["123"], ["CA"], ["456"], null, null],
   edges: [0, 1, 4, 0, 1, 2, 8, 3, 2, 3, 9, 2, 0, 5, 4, 1, 5, 3, 9, 4], cat: "ooafm", weak: "01000"};
 const adj = buildAdjacency(paths), strong = buildAdjacency(paths, true);
 assert.ok(adj.every(a => a instanceof Uint32Array));
@@ -89,14 +90,75 @@ assert.deepEqual(matchNames(paths, "JOHN SMITH", 2), [1, 3]);
 assert.deepEqual(matchNames(paths, "456", 12), [3]);
 assert.deepEqual(matchNames(paths, "CA", 12), []);
 assert.deepEqual(matchNames(paths, "missing", 12), []);
+assert.deepEqual(matchNames({...paths,search:[["EAST CLINIC","WEST HEALTH"]]}, "CLINIC WEST"), []);
+assert.deepEqual(matchNames({...paths,search:[["001234","ALTERNATE GROUP"]]}, "TERNATE"), [0]);
 // Exact release membership must survive moving source records to a deferred file.
 const releaseFiles = [{ds: "Owners", rel: "2024-01-01"}, {ds: "Owners", rel: "2024-07-01"},
   {ds: "Owners", rel: "2024-04-01"}, {ds: "Enrollments", rel: "2024-05-01"}];
 const released = {first: "2024-01-01", last: "2024-07-01", fs: [0, 1]};
 assert.equal(edgeInRelease(released, releaseFiles, "2024-04-01"), false);
-assert.equal(edgeInRelease(released, releaseFiles, "2024-05-01"), true);
+assert.equal(edgeInRelease(released, releaseFiles, "2024-05-01"), false);
 assert.equal(edgeInRelease(released, releaseFiles, "2024-07-01"), true);
 assert.equal(edgeInRelease(released, releaseFiles, "2025-01-01"), false);
+{
+  // A historical owner who is now only a controller. No one can infer April from a date range.
+  const link = {cat:"owner", roles:["Owner","Manager"], weak:false, pct:"100.00", recs:[
+    {code:"35",role:"Indirect owner",pct:"100.00",f:[0]}, {code:"43",role:"Controller",f:[0,1]},
+    {code:"41",role:"Director",f:[1]}]};
+  assert.equal(projectEdge(link,releaseFiles,"2024-04-01"),null);
+  const later = projectEdge(link,releaseFiles,"2024-07-01");
+  assert.equal(later.cat,"control");
+  assert.equal(later.pct,null);
+  assert.deepEqual(later.recs.map(r=>r.f),[[1],[1]]);
+  assert.deepEqual(later.roles,["Controller","Director"]);
+  assert.deepEqual(link.recs[1].f,[0,1]); // projection must leave the shared cache untouched
+  assert.deepEqual(linkDates(link,releaseFiles,true),["2024-01-01","2024-07-01"]);
+  assert.deepEqual(linkDates(later,releaseFiles,true),["2024-07-01"]);
+  const secondary = projectEdge({...link,recs:link.recs.slice(-1)},releaseFiles,"2024-07-01");
+  assert.equal(secondary.weak,true);
+  assert.deepEqual(linkDates(secondary,releaseFiles,true),[]);
+  assert.deepEqual(sharedDates(["Jan","Jul"],["Apr","Jul"]),["Jul"]);
+}
+{
+  // The two-hop route never coexisted. The longer route did, twice.
+  const p = {names:["A","B","C","D","E","F"],releases:["Jan","Apr","Jul"],
+    edges:[0,1,1,0,1,2,1,1,0,3,1,2,3,4,1,3,4,5,1,4,5,2,1,5],
+    seen:[1,2,6,6,6,6],strong:[1,2,6,2,6,6]};
+  const adj = buildAdjacency(p);
+  assert.deepEqual(datedPath(adj,p,0,2),{date:"Jul",edges:[2,3,4,5],common:["Apr","Jul"]});
+  assert.deepEqual(datedPath(adj,p,0,2,{together:false}),{date:"",edges:[0,1],common:[]});
+  assert.equal(datedPath(adj,p,0,2,{strong:true}).date,"Apr");
+  assert.equal(datedPath(adj,p,0,2,{strong:true,date:"Jul"}),null);
+  assert.equal(datedPath(adj,p,0,2,{date:"missing"}),null);
+}
+{
+  const a = {id:"O1",kind:"hospice",ccn:"000001",npi:"0123456789",paid:100.01};
+  const b = {...a,id:"O2",first_seen:"2025-01-01"};
+  const c = {...a,id:"O3",kind:"hha",paid:45.92,group:7};
+  assert.deepEqual(paymentSummary([a,b,c]),{paid:145.93,paid_providers:2});
+  assert.deepEqual(paymentSummary([{...a,paid:null}]),{paid:null,paid_providers:0});
+  assert.deepEqual(paymentSummary([{...a,paid:0}]),{paid:0,paid_providers:1});
+  const seen = new Set();
+  assert.deepEqual([a,b,c].map(n=>countedPayment(n,seen)),[100.01,"",45.92]);
+  assert.equal(historyOnly(b),true);
+  assert.equal(historyOnly({...a,shared_ccn:true}),true);
+  assert.equal(groupFor(a),"solo-O1"); assert.equal(groupFor(c),7);
+  assert.equal(publicId("party@7"),"party");
+  assert.equal(enrollmentMatch(a,"000001",true),"CCN");
+  assert.equal(enrollmentMatch(a,"1",true),"");
+  assert.equal(enrollmentMatch(a,"0123456789"),"NPI");
+  const old = {...a,ef:[0,1],prior:[{ccn:"000007",npi:"0123456788",f:[0]}]};
+  const files = [{rel:"2023"},{rel:"2024"}];
+  assert.equal(identityAt(old,files,"2023").ccn,"000007");
+  assert.equal(identityAt(old,files,"2024").ccn,a.ccn);
+  assert.equal(identityAt(old,files,"2020"),null);
+  assert.equal(enrollmentMatch(old,"000007",true),"Earlier CCN · 000007");
+  assert.equal(enrollmentMatch(old,"0123456788",true),"Earlier NPI · 0123456788");
+  const e = {id:"O1",before:"Jan",release:"Apr",event:"New enrollment"};
+  const groups = groupChanges([e,{...e,transition:true,event:"Owner/control added"},{...e,id:"O2"},{...e,before:"Feb"}]);
+  assert.equal(groups.length,3); assert.equal(groups[0].events.length,2);
+  assert.equal(groups[0].transition,true); assert.equal(groups[1].transition,false);
+}
 assert.equal(compareTableValues("100", "9"), 91);
 assert.ok(compareTableValues(null, 9, true) > 0);
 assert.ok(compareTableValues("alpha", "Beta") < 0);

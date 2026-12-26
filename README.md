@@ -14,15 +14,20 @@ the data from data.cms.gov and oig.hhs.gov.
 - Before publication, `scripts/site_sanity.py` checks every file for owner names, CMS IDs and criminal grounds.
 
 ## Methodology
-- **Networks** (`scripts/build_graph.py`): agencies are linked through owners and managing employees (by CMS associate
-  ID) and through shared building addresses. Address merges and their reasons are in `scripts/address_aliases.json`
+- **Networks** (`scripts/build_graph.py`) use qualifying owners, controllers and practice addresses. An address
+  needs a common release. Building-only matches and secondary roles remain visible. Numbered networks include
+  a hospice. The agency, party, comparison and path views also cover enrollments outside these networks. Address merges and their reasons are in `scripts/address_aliases.json`
   (checked with the U.S. Census geocoder, `scripts/check_address_aliases.py`); multi-tenant buildings that should not
   join networks are listed in `scripts/address_multitenant.json`.
 - **Indicators** (`scripts/backtest_indicators.py`, results in `docs/indicator_backtest.md`): candidate checks were
   declared before any result was seen and tested on the January 2024 cohort against revocations that came later,
   using a Mantel-Haenszel risk ratio stratified by state and a Bonferroni-adjusted threshold. Only hospice checks
   passed; home health agencies get metrics and national percentiles but no indicators.
-- **Metrics and indicators for the latest data** (`scripts/build_indicators.py`) use the same definitions.
+- **Metrics and indicators** (`scripts/build_indicators.py`) use provider type and CCN for billing and enrollment ID
+  for filing checks. Payments count once per type, CCN and year within each set. Overlapping sets are non-additive.
+- **Evidence** (`scripts/site_tables.py`) compares consecutive releases of each dataset. A dated view uses exact
+  file membership. The public exports omit local notes and review history. See [the investigator guide](site/about.html)
+  for lookup, citations, filing review and sharing cases.
 
 ## Build
 Requires Python 3.12+, Node 22, `brotli`, and about 3 GB of free RAM.
@@ -33,9 +38,18 @@ Requires Python 3.12+, Node 22, `brotli`, and about 3 GB of free RAM.
     python3 -I scripts/cms_files.py                          # data.cms.gov API endpoint per release (source links)
     mkdir -p out && .venv/bin/python -I scripts/backtest_indicators.py   # out/indicator_backtest.md
     .venv/bin/python -I scripts/build_indicators.py          # data/derived/indicators.json
-    .venv/bin/python -I scripts/build_site.py                # site/dist/ (creates ~/.config/caregraph/person_hmac_key on first run)
+    .venv/bin/python -I scripts/build_site.py --public       # site/dist/ (creates ~/.config/caregraph/person_hmac_key on first run)
     .venv/bin/python -I scripts/site_sanity.py               # publication check
-    node site/test_logic.js && node site/test_loading.js     # unit tests
+    python3 -IB scripts/test_site_tables.py                 # data and attribution tests
+    node site/test_logic.js && node site/test_loading.js     # logic and loading tests
+    node site/test_data.js                                  # browser rules on all built records, totals and releases
+
+With system Python Playwright, Chromium and WebGL2 available, test the built site on a local server.
+
+    systemd-run --user --scope -p MemoryMax=1800M -p MemorySwapMax=1400M /usr/bin/python3 -BP scripts/site_smoke.py
+
+The smoke test checks evidence, navigation, downloads, storage and WebGL fallbacks, and a throttled first visit.
+Rebuild indicators before building the site. Publish only `site/dist/` after the publication check passes.
 
 Keep the key secret and backed up: anyone with it can recompute codes from CMS IDs, and a new key changes every code.
 Your key gives every person different codes from the live site.

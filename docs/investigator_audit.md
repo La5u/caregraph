@@ -2,6 +2,8 @@
 
 26 December 2026 · [Public site](https://caregraph.lasu.dev/) · Build `cc422f10e3a050ad8fb5`
 
+> This report describes the audited public build above. The desktop implementation and regression tests in this repository address these findings. See the [investigator guide](../site/about.html) for the updated workflow and [verification commands](../README.md#build) for local builds. Deployment is separate.
+
 **Fix the chain of evidence first.** Exporting a case from another network changed the CMS records shown for a link. A separate counting error repeats payments in published totals. Both can survive into an investigator’s notes.
 
 **Until fixed**, reload the page after a case export, reopen the link and check the dated CMS rows. For an agency outside a numbered network, use its Markdown export after metrics finish loading. Check notes before sharing files. For payment analysis, count each provider type, CMS Certification Number (CCN) and year once within the set being analyzed.

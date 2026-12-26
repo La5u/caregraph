@@ -10,6 +10,8 @@
 <script src="graph_logic.__VERSION__.js"></script>
 <script src="renderer.__VERSION__.js"></script>
 <script src="tables.__VERSION__.js"></script>
+<script src="evidence.__VERSION__.js"></script>
+<script src="workspace.__VERSION__.js"></script>
 <script src="case.__VERSION__.js"></script>
 <style>
   body { background: #fff; color: #222; margin: 0; font: 13px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; display: flex; height: 100vh; }
@@ -136,23 +138,25 @@
     .tablefilters input, .tablefilters select { font-size: 16px; max-width: 100%; }
   }
 </style>
+<link rel="stylesheet" href="research.__VERSION__.css">
 </head>
-<body data-view="list" data-section="networks">
+<body data-view="list" data-section="agencies">
 <nav id="topnav" aria-label="Views"><b>CareGraph</b><a href="#/agencies">Agencies</a><a href="#/addresses">Addresses</a><a href="#/changes">Changes</a><a href="#/networks">Networks</a><a href="about.html">About &amp; data</a></nav>
-<section id="tableview" aria-live="polite"></section>
-<nav id="tabs"><button id="tab-list">Networks</button><button id="tab-map">Map</button></nav>
-<div id="side">
+<main id="tableview"></main>
+<div id="notice" role="status"></div>
+<dialog id="copy-dialog"><form method="dialog"><label>Copy this text<textarea readonly rows="8"></textarea></label><button>Close</button></form></dialog>
+<nav id="tabs" aria-label="Network view"><button id="tab-list">Networks</button><button id="tab-map">Map</button></nav>
+<div id="side" role="region" aria-labelledby="networks-title">
   <div id="head">
-    <div class="title">CareGraph <span class="badge past" style="vertical-align:2px">Preview</span></div>
-    <div class="note" style="margin:0 0 2px">Who owns and runs Medicare hospices and home health agencies</div>
+    <h1 class="title" id="networks-title">Networks <span id="example-tag"></span></h1>
     <div class="links"><a href="about.html">About &amp; data</a> · <a href="about.html#report">Report fraud</a></div>
     <div class="note"><span class="help" title="Networks group agencies through CMS listings across several releases. Links show listed roles or matched practice addresses, not proof of a current relationship, common control or wrongdoing. Data may be out of date or contain errors.">Public CMS records, as of Oct 2026. A link is not evidence of wrongdoing.</span></div>
   </div>
   <div id="controls">
-    <input type="text" id="q" placeholder="Agency or company name, city, CCN">
+    <input type="text" id="q" aria-label="Search numbered networks" placeholder="Name, city, CCN, NPI or code">
     <div class="row">
-      <select id="state"><option value="">All states</option></select>
-      <select id="sort">
+      <select id="state" aria-label="Network state"><option value="">All states</option></select>
+      <select id="sort" aria-label="Sort networks">
         <option value="n">Most agencies</option>
         <option value="paid">Most 2024 Medicare $</option>
         <option value="rev">Most revocations</option>
@@ -174,9 +178,10 @@
       <label for="pathto">To</label><input type="text" id="pathto" autocomplete="off" aria-controls="tomatches">
       <div id="tomatches" class="matches" aria-live="polite"></div>
       <div class="note">Type at least 3 characters, then pick a name (Enter picks a unique match).</div>
-      <label><input type="checkbox" id="pathstrong"> only owner / control / address links</label><br>
+      <label>Dates <select id="pathwhen"><option value="together">Listed together</option><option value="any">Any time</option></select></label>
+      <label><input type="checkbox" id="pathstrong" checked> Only qualifying ownership, control or address links</label><br>
       <button id="pathfind">Find</button>
-      <div class="note">A path can combine listings from different dates; its steps may never have existed at the same time.</div>
+      <div class="note">Listed together requires a common release on every step. Any time may connect unrelated periods.</div>
     </details>
   </div>
   <details id="legendwrap"><summary>Legend</summary>
@@ -227,13 +232,14 @@
   <div id="info"><div id="infobar"><button id="back" title="Back to the list (Esc)">← Networks</button><span id="infotitle" class="note" style="margin:0"></span></div><div id="infobody"></div></div>
 </div>
 <div id="vsplit" title="drag to resize"></div>
-<div id="main">
+<div id="main" role="main" aria-label="Network map">
   <div id="timebar">
     <button id="tableback" hidden>← Back to the table</button>
+    <button id="network-list">Agency list</button>
     <button id="fit" title="Fit network (F)">Fit</button>
     <span class="sep"></span>
     <label><input type="checkbox" id="alltime" checked> All releases</label>
-    <input type="range" id="rel" min="0" value="0" style="width:220px;vertical-align:middle" disabled>
+    <input type="range" id="rel" aria-label="Filing release" min="0" value="0" style="width:220px;vertical-align:middle" disabled>
     <span id="relname"></span>
     <span class="sep"></span>
     <span id="hiddencount" class="note" role="status"></span>
@@ -251,11 +257,14 @@ async function dataFile(name) {
 }
 // Network, record and address files are bucketed (see shardKey in graph_logic.js); one bucket holds {name: value}.
 const shardCache = {};
-async function shardItem(folder, stem) {
+async function shardItem(folder, stem, optional = false) {
   const path = shardPath(folder, stem);
   shardCache[path] ||= dataFile(path).catch(e => { delete shardCache[path]; throw e; });
   const bucket = await shardCache[path];
-  if (!(String(stem) in bucket)) throw new Error(folder + "/" + stem);
+  if (!Object.hasOwn(bucket, String(stem))) {
+    if (optional) return null;
+    throw new Error(folder + "/" + stem);
+  }
   return bucket[String(stem)];
 }
 // Set by scripts/build_site.py --private only: real names, so no "pseudonymized" wording.
@@ -268,6 +277,7 @@ let indexPromise;
 function loadIndex() {
   if (!indexPromise) indexPromise = dataFile("index").then(d => {
     INDEX = d; LATEST = d.releases.at(-1);
+    for (const date of [...d.releases].reverse()) $("pathwhen").add(new Option(date,date));
     [...new Set(d.groups.flatMap(g => g.states))].sort().forEach(s => $("state").add(new Option(s, s)));
     $("srcs").title = (d.sources || []).join("\n");
     $("rel").max = d.releases.length - 1; $("rel").value = d.releases.length - 1; $("relname").textContent = LATEST;
@@ -285,28 +295,41 @@ function searchNow() { loadSearch().catch(() => {
   if ($("q").value.trim()) { $("list").innerHTML = '<div class="empty">Could not load search. <button id="searchretry">Retry</button></div>'; $("searchretry").onclick = searchNow; }
 }); }
 let panelVersion = 0;
-function loadRecords(gid) {
-  const d = cache[gid];
+async function loadRecords(gid) {
+  const d = await loadGroup(gid);
   if (!d.recordsPromise) d.recordsPromise = shardItem("r", gid).then(records => {
     if (records.length !== d.edges.length) throw new Error("record count");
     d.edges.forEach((e, i) => { e.recs = records[i]; });
-    if (current === gid) network?.edges.forEach((e, i) => { e.recs = records[i]; });
     d.recordsLoaded = true;
+    return d;
   }).catch(e => { d.recordsPromise = null; throw e; });
   return d.recordsPromise;
 }
+// Only the view that owns these rendered edges may attach or project its records.
+function bindGraphRecords(d) {
+  if (G !== d || network?.source !== d) return;
+  const date = graphDate();
+  if (network.labelDate !== date) labelAgencies(network.nodes,date);
+  for (const edge of network.edges) {
+    const raw = d.edges[edge.id], projected = projectEdge(raw, INDEX.files, date);
+    if (!projected) { edge.hidden = true; continue; }
+    Object.assign(edge, edgeObj(projected,edge.id), {pct:projected.pct ?? null, weak:!!projected.weak, recs:projected.recs});
+  }
+}
 function panelRecords(draw) {
-  const version = ++panelVersion, gid = current;
-  if (cache[gid].recordsLoaded) { draw(); return; }
+  const version = ++panelVersion, gid = current, owner = G;
+  if (owner?.recordsLoaded) { bindGraphRecords(owner); draw(); return; }
   INFO.innerHTML = '<small role="status">Loading source records…</small>';
-  loadRecords(gid).then(() => { if (version === panelVersion && current === gid) draw(); }).catch(() => {
+  loadRecords(gid).then(d => {
+    if (version === panelVersion && current === gid && G === d && owner === d) { bindGraphRecords(d); draw(); }
+  }).catch(() => {
     if (version !== panelVersion || current !== gid) return;
     INFO.innerHTML = '<small>Could not load source records. <button id="recordretry">Retry</button></small>';
     $("recordretry").onclick = () => panelRecords(draw);
   });
 }
 const esc = v => String(v ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
-const fmt$ = v => v == null ? "no 2024 claims found" : "$" + Math.round(v).toLocaleString();
+const fmt$ = v => v == null ? "Unavailable" : "$" + Math.round(v).toLocaleString();
 const isEnr = n => n.kind === "hospice" || n.kind === "hha";
 const revCat = n => { const r = (n.rev_reason || "").toUpperCase(); return r.includes("(A)(8)") ? "billing" : r.includes("(A)(19)") ? "affiliation" : "other"; };
 const REV = {billing: "#8b0000", affiliation: "#e3241b", other: "#f4978e"};
@@ -346,20 +369,18 @@ function setView(v) {
 }
 function netMsg(html) { $("netmsg").innerHTML = html; $("netmsg").style.display = html ? "flex" : "none"; }
 // URL: #<network> or #<network>/<node id>. Changing network adds a history entry; picking a node replaces it.
-function setHash(gid, node, push) {
-  const solo = String(gid).startsWith("solo-"), eid = String(gid).slice(5);
-  const h = (solo ? "#/agency/" + encodeURIComponent(eid) : "#" + gid) + (node && !(solo && node.id === eid) ? "/" + encodeURIComponent(node.id) : "");
+function graphDate() { return $("alltime").checked ? "" : INDEX?.releases[$("rel").value] || ""; }
+function setHash(gid, node, push, edge = null) {
+  const h = hrefQuery("#" + gid + (node || edge ? "/" + encodeURIComponent(node?.id || edge.to) : ""),
+    {date:graphDate(),party:edge && publicId(edge.from)});
   if (h !== location.hash) history[push ? "pushState" : "replaceState"](null, "", h);
 }
 function parseHash() {
-  if (location.hash.startsWith("#/agency/")) {
-    const [, , eid, node] = location.hash.slice(1).split("/");
-    try { return {id: "solo-" + decodeURIComponent(eid), node: node ? decodeURIComponent(node) : decodeURIComponent(eid)}; } catch { return {}; }
-  }
-  const [g, n] = location.hash.slice(1).split("/");
-  let node = null;
-  try { node = n ? decodeURIComponent(n) : null; } catch {}
-  return {id: parseInt(g), node};
+  const [g, n] = location.hash.slice(1).split("?")[0].split("/");
+  try {
+    return {id:/^solo-[a-zA-Z0-9]+$/.test(g) ? g : Number(g), node:n && decodeURIComponent(n),
+      date:tableParams().get("date"),party:tableParams().get("party")};
+  } catch { return {}; }
 }
 function showList() { panelVersion++; $("side").classList.remove("detail"); }
 // Legend: hover highlights matching nodes / links (others dimmed), click keeps it.
@@ -394,7 +415,11 @@ function stepFind(d) {
   findBar(); select(find.hits[find.at]); network.focus(find.hits[find.at].id);
 }
 function applyDim() {
-  document.querySelectorAll(".lg").forEach(el => el.classList.toggle("on", el.dataset.f === legendPin));
+  document.querySelectorAll(".lg").forEach(el => {
+    const active = el.dataset.f === legendPin;
+    el.classList.toggle("on",active);
+    el.setAttribute("aria-pressed",String(active));
+  });
   if (!network) return;
   const f = legendHover || legendPin, nf = f && NODE_F[f], ef = f && EDGE_F[f];
   const keep = new Set();
@@ -417,7 +442,7 @@ function legendCounts() {
   }
 }
 let INDEX, LATEST, network, current, G = null, animate = false;
-const cache = {};
+const cache = Object.create(null);
 let pathsPromise, pathEdgesPromise, pathsData, pathResult = null;
 const pathAdj = {}, pathKinds = {h: "hospice", H: "HHA", p: "person", o: "org", a: "address"};
 const pathCats = {o: "owner", c: "control", f: "officer/director", m: "manager", a: "address", x: "other",
@@ -431,11 +456,7 @@ function loadPaths(edges = false) {
   if (!edges) return pathsPromise;
   if (!pathEdgesPromise) pathEdgesPromise = pathsPromise.then(async p => {
     Object.assign(p, await dataFile("path-edges"));
-    p.firstEdge = new Int32Array(p.names.length).fill(-1);
-    for (let i = 0; i < p.edges.length / 4; i++) for (let j = 0; j < 2; j++) {
-      const n = p.edges[i * 4 + j];
-      if (p.firstEdge[n] < 0 && p.edges[i * 4 + 2] >= 0) p.firstEdge[n] = i;
-    }
+    p.index = new Map(p.ids.map((id,i) => [id,i]));
     return p;
   }).catch(e => { pathEdgesPromise = null; throw e; });
   return pathEdgesPromise;
@@ -449,8 +470,7 @@ async function suggestPathNames(id) {
   const state = pathInputs[id], version = ++state.version, query = $(id).value;
   state.node = null; state.matches = []; $(state.list).textContent = "";
   if (!query.trim()) return;
-  const loading = loadPaths();
-  if (query.trim().length < 3) { loading.catch(() => {}); return; }
+  if (query.trim().length < 3) return;
   $(state.list).textContent = "Loading…";
   try {
     const p = await loadPaths();
@@ -458,7 +478,7 @@ async function suggestPathNames(id) {
     state.matches = matchNames(p, query, 12);
     $(state.list).innerHTML = state.matches.map(n => {
       const group = p.sub[n] || "";
-      const detail = p.search[n].replace(p.names[n].toUpperCase(), "").trim();
+      const detail = [p.ids[n],p.search[n].replace(p.names[n].toUpperCase(), "").trim()].join(" · ");
       return `<button type="button" data-match="${n}"><b>${esc(p.names[n])}</b> · ${esc(pathKinds[p.kinds[n]])} · ${esc(group)}<br><small>${esc(detail)}</small></button>`;
     }).join("") || "No names match.";
   } catch {
@@ -472,68 +492,31 @@ for (const [id, state] of Object.entries(pathInputs)) {
     if (ev.key === "Enter" && state.matches.length === 1) { ev.preventDefault(); pickPathName(id, state.matches[0]); }
   };
 }
-function connectionInfo() {
-  if (!pathResult) return;
-  let node = pathResult.from;
-  INFO.innerHTML = `<b>${pathResult.edges.length} steps</b>` + pathResult.edges.map((i, step) => {
-    const [a, b, g, k] = pathsData.edges.slice(i * 4, i * 4 + 4), next = a === node ? b : a;
-    const e = cache[g]?.edges[k], label = e && roles(e) || pathCats[pathsData.cat[i]];
-    const nm = j => esc(nice(pathsData.names[j])) + (pathsData.sub?.[j] ? ` <small style="color:#888">${esc(pathsData.sub[j])}</small>` : "");
-    const line = `<button class="pathstep" data-step="${step}">${nm(node)} — ${esc(label)} — ${nm(next)} · network #${g}</button>`;
-    node = next; return line;
-  }).join("");
-}
-async function openPathStep(step) {
-  const result = pathResult;
-  if (!result || !Number.isInteger(step) || step < 0 || step >= result.edges.length) return;
-  const i = result.edges[step], g = pathsData.edges[i * 4 + 2], k = pathsData.edges[i * 4 + 3];
-  setView("map");
-  try {
-    if (current !== g || G !== cache[g]) await show(g);
-    if (current !== g || pathResult !== result) return;
-    const edges = result.edges.filter(e => pathsData.edges[e * 4 + 2] === g)
-      .map(e => network.edges[pathsData.edges[e * 4 + 3]]);
-    if (edges.some(e => !activeAt(e))) {
-      $("alltime").checked = true; $("rel").disabled = true;
-      $("rel").value = INDEX.releases.length - 1; $("relname").textContent = LATEST;
-    }
-    for (const e of edges) { revealed.add(e.from); revealed.add(e.to); }
-    filterGraph();
-    const edge = network.edges[k];
-    select(null, edge);
-    for (const e of edges) {
-      e.highlighted = true;
-      network.nodeById.get(e.from).highlighted = true; network.nodeById.get(e.to).highlighted = true;
-    }
-    network.refresh(); network.fit([edge.from, edge.to], true);
-    panelVersion++; connectionInfo();
-  } catch { INFO.textContent = `Could not open network #${g}. Click Find to retry.`; }
-}
 $("pathfind").onclick = async () => {
-  $("pathfind").disabled = true; INFO.textContent = "Finding connection…";
-  pathResult = null;
+  const version = routeVersion;
+  $("pathfind").disabled = true;
   try {
-    const p = await loadPaths(true), nodes = [];
-    for (const [id, state] of Object.entries(pathInputs)) {
+    const p = await loadPaths(), nodes = [];
+    if (version !== routeVersion) return;
+    for (const [id,state] of Object.entries(pathInputs)) {
       if (state.node == null) {
-        const matches = matchNames(p, $(id).value, 12);
-        if (matches.length === 1) pickPathName(id, matches[0]);
+        const matches = matchNames(p,$(id).value);
+        if (matches.length === 1) pickPathName(id,matches[0]);
       }
-      if (state.node == null) { INFO.textContent = "Pick a name from each suggestion list first."; return; }
+      if (state.node == null) { $(state.list).textContent = "Pick a name from the suggestions."; return; }
       nodes.push(state.node);
     }
-    const [from, to] = nodes, strong = $("pathstrong").checked;
-    if (from === to) { INFO.textContent = "From and To are the same node (0 steps)."; return; }
-    const adj = pathAdj[strong] ||= buildAdjacency(p, strong), edges = shortestPath(adj, p, from, to);
-    if (!edges) { INFO.textContent = "No path found." + (strong ? " Try unticking ‘only owner / control / address links’." : ""); return; }
-    pathResult = {from, edges}; connectionInfo();
-  } catch { INFO.textContent = "Could not load connection data. Click Find to retry."; }
+    if (nodes[0] === nodes[1]) { $("tomatches").textContent = "Choose two different records."; return; }
+    const when = $("pathwhen").value;
+    location.hash = pathHash(p.ids[nodes[0]],p.ids[nodes[1]],when,$("pathstrong").checked);
+  } catch { $("tomatches").textContent = "Could not load names. Click Find to retry."; }
   finally { $("pathfind").disabled = false; }
 };
 
 async function loadGroup(id) {
   if (!cache[id]) {
     const d = await shardItem("g", id);
+    if (cache[id]) return cache[id];
     d.byId = Object.fromEntries(d.nodes.map(n => [n.id, n]));
     cache[id] = d;
   }
@@ -545,23 +528,25 @@ function rowHtml(g) {
   const st = g.states.length > 6 ? g.states.slice(0, 5).join(" ") + ` +${g.states.length - 5}` : g.states.join(" ");
   const agencies = [g.n_hospice ? `${g.n_hospice} hospice${g.n_hospice > 1 ? "s" : ""}` : "", g.n_hha ? `${g.n_hha} home health` : ""].filter(Boolean).join(" · ");
   return `<div class="grp${g.id === current ? " sel" : ""}" data-id="${esc(g.id)}" tabindex="0" role="button">` +
-    `<div class="r1"><b>#${esc(g.id)}</b> <span>${esc(agencies)}</span><span class="amt" title="2024 Medicare payments: ${esc(fmt$(g.paid))}">${esc(money(g.paid))}</span></div>` +
+    `<div class="r1"><b>#${esc(g.id)}${landingNetwork === g.id ? " · Example" : ""}</b> <span>${esc(agencies)}</span><span class="amt" title="2024 Medicare payments: ${esc(fmt$(g.paid))}">${g.paid != null ? esc(money(g.paid)) + " · 2024" : "—"}</span></div>` +
     `<div class="r2">${g.n_revoked ? `<span class="badge rev" title="${g.n_affil ? esc(g.n_affil) + " cite 42 CFR 424.535(a)(19), revocation for affiliations" : "revoked by CMS"}">${esc(g.n_revoked)} revoked</span>` : ""}` +
-    `${g.n_gone ? `<span class="badge past" title="not in the latest enrollment file">${esc(g.n_gone)} past</span>` : ""}${esc(st)}</div>` +
+    `${g.n_gone ? `<span class="badge past" title="not in the latest enrollment file">${esc(g.n_gone)} past</span>` : ""}${esc(st)} · ${g.paid_providers ?? 0} paid provider${g.paid_providers === 1 ? "" : "s"}</div>` +
     `<div class="ppl">${esc(g.n_people || 0)} ${g.n_people === 1 ? "person" : "people"} · ${esc(g.n_orgs || 0)} ${g.n_orgs === 1 ? "company" : "companies"}</div></div>`;
 }
 const LIMIT = 300;
+let listLimit = LIMIT;
 function renderList() {
   const st = $("state").value, q = $("q").value.toUpperCase().trim(), rev = $("onlyrev").checked;
   if (!INDEX) return;
   if (q && !searchData) { $("list").innerHTML = '<div class="empty" role="status">Loading search…</div>'; searchNow(); return; }
-  const gs = INDEX.groups.filter(g => (!st || g.states.includes(st)) && (!rev || g.n_revoked) && (!q || (searchData[g.id] || "").includes(q)));
+  const gs = INDEX.groups.filter(g => (!st || g.states.includes(st)) && (!rev || g.n_revoked) && (!q || searchData[g.id]?.some(term=>term.includes(q))));
   const key = SORTKEY[$("sort").value], focused = document.activeElement?.closest?.(".grp")?.dataset.id;
   gs.sort((a, b) => key(b) - key(a));
-  const limit = Math.max(LIMIT, gs.findIndex(g => g.id === landingNetwork) + 1);
+  const limit = Math.max(listLimit, gs.findIndex(g => g.id === landingNetwork) + 1);
   $("list").innerHTML = gs.length ? gs.slice(0, limit).map(rowHtml).join("") +
-    (gs.length > limit ? `<div class="note" style="padding:6px 8px">Showing ${limit} of ${gs.length}; narrow with search or state.</div>` : "")
-    : '<div class="empty">No networks match. Try fewer letters or another state.</div>';
+    (gs.length > limit ? `<button id="more-networks">Load next ${Math.min(LIMIT, gs.length-limit)} · ${limit} of ${gs.length}</button>` : "")
+    : `<div class="empty">No numbered networks match. <a href="${esc(hrefQuery("#/agencies",{q:$("q").value.trim()}))}">Search all agencies</a></div>`;
+  if ($("more-networks")) $("more-networks").onclick = () => { listLimit = limit + LIMIT; renderList(); };
   if (focused) document.querySelector(`.grp[data-id="${focused}"]`)?.focus({preventScroll: true});
 }
 let listTimer;
@@ -570,13 +555,27 @@ const renderListSoon = () => { clearTimeout(listTimer); listTimer = setTimeout((
 // Listed in the selected release: checked against the release files of the link's own records, so a link
 // missing from a release between its first and last listing is hidden there.
 function activeAt(e) {
-  if ($("alltime").checked || !e.first) return true;
+  if ($("alltime").checked) return true;
   const r = INDEX.releases[$("rel").value];
-  // A release without a file of the link's own dataset (2026-01-02 has no enrollment file, 2026-01-21 no owner
-  // files) says nothing about the link: fall back to its first..last range there.
   return edgeInRelease(e, INDEX.files, r);
 }
 
+function graphIdentity(n,date = graphDate()) {
+  return date && isEnr(n) ? identityAt(n,INDEX.files,date) || n : n;
+}
+function labelAgencies(nodes,date) {
+  const seen = new Map(), agencies = nodes.filter(isEnr);
+  for (const n of agencies) {
+    const identity = graphIdentity(n,date);
+    n.label = clip(titleOf(identity),32);
+    seen.set(n.label,(seen.get(n.label) || 0) + 1);
+  }
+  for (const n of agencies) {
+    const city = graphIdentity(n,date).city;
+    if (seen.get(n.label) > 1 && city) n.label += " · " + nice(city);
+  }
+  network.labelDate = date;
+}
 function nodeObj(n, maxPaid, deg = 0) {
   return {...n, homeX: n.x, homeY: n.y,
     label: n.building ? clip(`${n.building.agencies} agencies · ${nice(n.name)}`, 40) : clip(nice(n.dba || n.name || n.id), 32) + (n.weak ? ` [${n.n_enrollments}]` : ""),
@@ -590,7 +589,7 @@ function nodeObj(n, maxPaid, deg = 0) {
 }
 function edgeObj(e, i) {
   return {...e, id: i, color: CAT[e.cat] || "#777", opacity: e.weak ? 0.4 : 0.9,
-    dashed: !!(e.last && e.last < LATEST), width: e.weak ? 1 : 2};
+    dashed: !graphDate() && !!(e.last && e.last < LATEST), width: e.weak ? 1 : 2};
 }
 function roles(e) { return (e.roles || []).join(", "); }
 function roleText(e) { return roles(e).toLowerCase().replace(/w-2/g, "W-2").replace(/(unit|suite) ([\w/ ]+)/g, (m, k, u) => k + " " + u.toUpperCase().replace("NO SUITE", "no suite")).replace(/^./, c => c.toUpperCase()); }
@@ -603,7 +602,7 @@ function layoutSpacing() { return +$("spacing").value * 130 / 0.35; }
 // keep: stop the animation for a gather (not remembered, no dot separation that could move the gathered rings).
 function setLayout(on, keep = false) {
   animate = on;
-  if (!keep) localStorage.setItem("animate", on ? "1" : "0");
+  if (!keep) storePreference("animate", on ? "1" : "0");
   $("animate").setAttribute("aria-pressed", String(on));
   $("animate").textContent = on ? "Freeze layout" : "Animate layout";
   if (!network) return;
@@ -647,7 +646,7 @@ function filterGraph() {
   if (!network || !G) return;
   const all = $("alltime").checked, dangling = $("dangling").checked, officers = $("officers").checked;
   const used = new Set(), core = new Set(), expanded = new Set();
-  for (const e of G.edges) {
+  for (const e of network.edges) {
     if (!activeAt(e)) continue;
     used.add(e.from); used.add(e.to);
     if (["owner", "control", "address"].includes(e.cat)) core.add(e.from);
@@ -668,36 +667,48 @@ function select(node = null, edge = null) {
   for (const n of network.nodes) n.highlighted = n === node;
   for (const e of network.edges) e.highlighted = e === edge;
   network.refresh();
-  if (current != null && G === cache[current]) setHash(current, node, false);
+  if (current != null && G === cache[current] && (node || edge || location.hash !== "#/networks"))
+    setHash(current, node, false, edge);
   if (node) info(node);
   else if (edge) edgeInfo(edge);
   else showList();
 }
-async function show(gid, push = false, version = routeVersion) {
+async function show(gid, version = routeVersion) {
   await loadIndex();
   if (version !== routeVersion) return;
   panelVersion++;
   current = gid;
   document.body.dataset.section = "networks";
-  setHash(gid, null, push);
+  $("network-list").disabled = true;
   const title = String(gid).startsWith("solo-") ? "agency" : "network #" + gid;
   const wait = cache[gid] ? 0 : setTimeout(() => version === routeVersion && current === gid && netMsg(`Loading ${title}…`), 150);
   let d;
-  try { d = await loadGroup(gid); }
+  try { d = await (graphDate() ? loadRecords(gid) : loadGroup(gid)); }
   catch (e) {
     clearTimeout(wait);
-    if (version === routeVersion && current === gid) { netMsg(`Could not load ${title}. <button id="netretry">Retry</button>`); $("netretry").onclick = () => show(gid).catch(() => {}); }
+    if (version === routeVersion && current === gid) { netMsg(`Could not load ${title}. <button id="netretry">Retry</button>`); $("netretry").onclick = route; }
     throw e;
   }
   clearTimeout(wait);
   if (version !== routeVersion || current !== gid) return;
   netMsg("");
   G = d;
+  $("network-list").disabled = false;
+  $("example-tag").textContent = landingNetwork === gid ? "Explore an example · #" + gid : "";
   if (!G.maxPaid) G.maxPaid = G.nodes.reduce((max, n) => Math.max(max, n.paid || 0), 1);
   if (!network) {
-    network = new GraphRenderer($("net"), {tooltip: (kind, obj) => kind === "node"
-      ? `${nice(obj.dba || obj.name || obj.id)} (${{hospice: "hospice", hha: "home health", person: "person", org: "company", address: "address"}[obj.kind] || obj.kind})`
-      : `${roleText(obj)}${obj.cat === "owner" && obj.pct && +obj.pct ? " " + obj.pct + "%" : ""}\n${obj.first ? (obj.first === obj.last ? obj.first : obj.first + " – " + obj.last) : ""}`});
+    try { network = new GraphRenderer($("net"), {tooltip: (kind, obj) => kind === "node"
+      ? `${titleOf(graphIdentity(obj))} (${{hospice: "hospice", hha: "home health", person: "person", org: "company", address: "address"}[obj.kind] || obj.kind})`
+      : `${roleText(obj)}${graphDate() && obj.cat === "owner" && obj.pct != null ? " " + obj.pct + "%" : ""}\n${obj.first ? (obj.first === obj.last ? obj.first : obj.first + " – " + obj.last) : ""}`});
+    } catch {
+      network = null;
+      // Keep the HTML controls and status region when WebGL initialization fails.
+      for (const element of $("net").querySelectorAll("canvas,.graph-tooltip")) element.remove();
+      $("fit").disabled = $("zoomin").disabled = $("zoomout").disabled = true;
+      netMsg('Map unavailable · open a record from the agency list.');
+      renderList(); networkDirectory(); return;
+    }
+    $("fit").disabled = $("zoomin").disabled = $("zoomout").disabled = false;
     network.on("click", ({node, edge}) => select(node, edge));
     network.on("doubleclick", ({node}) => { if (node) gatherNeighbors(node.id); });   // on empty space the renderer zooms in
   }
@@ -705,15 +716,16 @@ async function show(gid, push = false, version = routeVersion) {
   network.hovered = null; network._hideTip();
   const deg = {};
   for (const e of G.edges) { deg[e.from] = (deg[e.from] || 0) + 1; deg[e.to] = (deg[e.to] || 0) + 1; }
-  const objs = G.nodes.map(n => nodeObj(n, G.maxPaid, deg[n.id] || 0)), seen = {};
-  for (const o of objs) if (isEnr(o)) seen[o.label] = (seen[o.label] || 0) + 1;
-  for (const o of objs) if (isEnr(o) && seen[o.label] > 1 && o.city) o.label += " · " + nice(o.city);
+  const objs = G.nodes.map(n => nodeObj(n, G.maxPaid, deg[n.id] || 0));
+  labelAgencies(objs,graphDate());
   objs.sort((a, b) => (a.status === "revoked") - (b.status === "revoked"));
   network.setGraph(objs, G.edges.map(edgeObj));
+  network.source = d;
+  if (d.recordsLoaded) bindGraphRecords(d);
   filterGraph();
   // Apply home coordinates and separate dots before any requested animation.
   const resume = animate; animate = false; setSpacing(); animate = resume;
-  select(); network.fit();
+  showList(); network.fit();
   updateFind(true);
   if (animate) network.startLayout(layoutSpacing());
   renderList();
@@ -729,56 +741,56 @@ function releaseLinks(indexes, urlFor) {
 }
 function edgeInfo(e) { panelRecords(() => drawEdgeInfo(e)); }
 function drawEdgeInfo(e) {
-  const name = id => { const n = G.byId[id]; return nice(n?.dba || n?.name || id); };
-  const records = (e.recs || []).map(r => {
-    const pages = [...new Set((r.f || []).map(i => datasetUrl(INDEX.files, i)).filter(Boolean))];
-    return `<div class="record"><b>${esc(r.role || (r.addr ? "Address" : roles(e)))}</b>${r.code ? ` (${esc(r.code)})` : ""}
-      ${r.addr ? `<br>${esc(r.addr)}` : ""}${r.nm || r.aid ? `<br>Listed as: ${esc([r.nm, r.aid && "CMS associate ID " + r.aid].filter(Boolean).join(" · "))}` : ""}
-      ${r.pct != null && r.pct !== "" ? `<br>Ownership: ${esc(r.pct)}%` : ""}
-      ${r.assoc ? `<br>Association date: ${esc(r.assoc)}` : ""}
-      <br>Releases: ${releaseLinks(r.f, i => recordUrl(INDEX.files, i, e, r))}
-      <br>${pages.map(url => sourceLink(url, "dataset page")).join(" ")}</div>`;
-  }).join("");
-  INFO.innerHTML = `<b>${esc(name(e.from))} — ${esc(name(e.to))}</b>` +
-    (records || `<p>${esc(roles(e))}${e.pct ? ` · ${esc(e.pct)}%` : ""}<br>${esc(e.first)} .. ${esc(e.last)}<br><small class="src">${esc(e.src)}</small></p>`) +
-    (records ? '<div class="note">Links open the matching rows in the CMS data API (JSON).</div>' : "");
+  const n = G.byId[e.to], edge = {...e,party:G.byId[e.from]};
+  INFO.innerHTML = `<b>${esc(titleOf(edge.party))} — ${esc(titleOf(graphIdentity(n)))}</b>
+    <p>${esc(compactDate(graphDate()))}</p><a href="${esc(agencyHash(n,graphDate(),publicId(e.from)))}">Open dated evidence</a>` +
+    sideOfLink(n,edge,graphDate());
 }
 
 function info(n) { panelRecords(() => drawInfo(n)); }
 function drawInfo(n) {
   if (!G.adj) { G.adj = {}; G.edges.forEach(e => { (G.adj[e.from] ||= []).push(e); (G.adj[e.to] ||= []).push(e); }); }
-  const es = G.adj[n.id] || [];
+  const es = (G.adj[n.id] || []).map(e => projectEdge(e,INDEX.files,graphDate())).filter(Boolean);
   const links = es.map(e => { const o = G.byId[e.from === n.id ? e.to : e.from];
-    const st = isEnr(o) ? ` <b style="color:${enrColor(o)}">${o.status === "revoked" ? "revoked " + esc(o.rev_date) : o.status === "active" ? "" : "past"}</b>` : "";
+    const st = !graphDate() && isEnr(o) ? ` <b style="color:${enrColor(o)}">${o.status === "revoked" ? "revoked " + esc(o.rev_date) : o.status === "active" ? "" : "past"}</b>` : "";
     const latest = latestRecord(INDEX.files, e);
-    const role = roleText(e);
-    return `<a class="jump" tabindex="0" role="link" data-node="${esc(o.id)}">${esc(nice(o.dba || o.name || o.id))}</a>${st}<br><small class="src">${esc(role)}${e.cat === "owner" && e.pct && +e.pct ? " " + esc(e.pct) + "%" : ""}${e.first ? " · " + esc(e.first === e.last ? e.first : e.first + " – " + e.last) : ""}</small>` +
+    const role = roleSummary(e,graphDate()) || roleText(e);
+    return `<a class="jump" tabindex="0" role="link" data-node="${esc(o.id)}">${esc(titleOf(graphIdentity(o)))}</a>${st}<br><small class="src">${esc(role)} · ${esc(e.last)}</small>` +
       (latest ? sourceLink(recordUrl(INDEX.files, latest.i, e, latest.record), "rows") : `<br><small class="src">${esc(e.src)}</small>`); });
   const linkList = links.slice(0, 12).map(l => `<div class="linked">${l}</div>`).join("") +
     (links.length > 12 ? `<details><summary>Show all ${links.length}</summary>${links.slice(12).map(l => `<div class="linked">${l}</div>`).join("")}</details>` : "");
-  const row = (k, v, url) => v == null || v === "" ? "" : `<tr><td style="color:#666;padding-right:6px;vertical-align:top">${esc(k)}</td><td>${v}${sourceLink(url)}</td></tr>`;
+  const row = (k, v, url) => v == null || v === "" ? "" : `<tr><td>${esc(k)}</td><td>${v}${sourceLink(url)}</td></tr>`;
   const pct = v => v == null ? "—" : v + "%";
   if (isEnr(n)) {
+    const selected = graphDate(), identity = identityAt(n,INDEX.files,selected) || n;
     const ef = latestFile(INDEX.files, n.ef), enrollment = ef == null ? null : enrollmentUrl(INDEX.files, ef, n.id);
+    const listing = selected ? n.ef?.find(i=>INDEX.files[i].rel === selected) : ef;
+    const selectedSource = listing == null ? null : enrollmentUrl(INDEX.files,listing,n.id);
     const care = careCompareUrl(n), payments = paymentsUrl(INDEX.files, INDEX.ext, n);
-    INFO.innerHTML = `<b style="font-size:14px">${esc(nice(n.name))}</b> <small>(${n.kind === "hha" ? "home health agency" : "hospice"})</small>${sourceLink(enrollment)}${n.dba ? "<br>dba " + esc(nice(n.dba)) + sourceLink(enrollment) : ""}<h3>Summary</h3><table>
-      ${row("Status", n.status === "revoked" ? `<b style="color:${enrColor(n)}">revoked ${esc(n.rev_date)}</b><br>${esc(n.rev_reason)}<br><small class="src">CMS reason text, as published in the CMS Revocation Extract 2026-10-21</small>` : n.status === "active" ? "listed in latest enrollment file; no revocation row found" : esc(n.status) + "<br><small>This does not establish that the agency closed.</small>", n.status === "revoked" ? revocationUrl(INDEX.files, INDEX.ext, n.id) : enrollment)}
+    INFO.innerHTML = `<div class="actions pin-actions"><a href="${esc(agencyHash(n,graphDate()))}">Open record</a>
+      <button data-case-toggle="${esc(n.id)}">Add to case</button><button data-export="${esc(n.id)}">Markdown</button></div>
+      <h2>${esc(titleOf(identity))}</h2> <small>(${typeLabel(identity)})</small>${sourceLink(selectedSource)}
+      ${identityNote({agency:n,date:selected,identity:listing == null ? null : identity})}
+      <h3>Summary</h3><table>
+      ${graphDate() ? row("Selected filing",esc(releaseStatus(n,graphDate()))) : ""}
+      ${row("Latest status", n.status === "revoked" ? `<b style="color:${enrColor(n)}">${selected && selected < timelineDateKey(n.rev_date) ? "Later revocation · " : "Revoked "}${esc(n.rev_date)}</b><br>${esc(n.rev_reason)}<br><small class="src">CMS reason text, as published in the CMS Revocation Extract 2026-10-21</small>` : n.status === "active" ? "listed in latest enrollment file; no revocation row found" : esc(n.status) + "<br><small>This does not establish that the agency closed.</small>", n.status === "revoked" ? revocationUrl(INDEX.files, INDEX.ext, n.id) : enrollment)}
       ${row("Re-enrollment bar", esc(n.rev_bar || (n.status === "revoked" ? "Not supplied in the published field used here; check the CMS row" : "")), revocationUrl(INDEX.files, INDEX.ext, n.id))}
-      ${row("Enrollment / CCN", esc(n.id + " / " + (n.ccn || "—")), enrollment)}
+      ${row("Enrollment / CCN", esc(n.id + " / " + (identity.ccn || "—")), selectedSource)}
       ${row("In enrollment file", n.ef?.length ? releaseLinks(n.ef, i => enrollmentUrl(INDEX.files, i, n.id)) : n.first_seen ? esc(n.first_seen + " .. " + n.last_seen) : null)}
-      ${row("Address", esc(nice([n.address, n.city].filter(Boolean).join(", ")) + (n.state ? ", " + n.state : "")), enrollment)}
+      ${row("Agency NPI",esc(identity.npi),nppesUrl(identity))}
+      ${row("Latest address", esc(nice([n.address, n.city].filter(Boolean).join(", ")) + (n.state ? ", " + n.state : "")), enrollment)}
       ${row("Phone", esc(n.phone), care)}
       ${row("Certified", esc(n.certified), care)}
-      ${row("2024 Medicare paid", fmt$(n.paid), payments)}
+      ${row("2024 CCN history", fmt$(n.paid), payments)}
       ${row("2024 patients", esc(n.benes_2024), payments)}
       ${n.paid_prev == null ? "" : row("Medicare paid in " + n.paid_year, fmt$(n.paid_prev) + (n.benes_prev ? " (" + esc(n.benes_prev) + " patients)" : ""),
           apiUrl(INDEX.files[n.pf], {PRVDR_ID: n.ccn, SMRY_CTGRY: "PROVIDER"}))}
       ${row("Hospice Care Index", n.hci_score == null ? null : esc(n.hci_score) + " / 10", care)}
       ${row("Early / late live disch.", n.pct_early_live_discharge == null ? null : esc(pct(n.pct_early_live_discharge) + " / " + pct(n.pct_late_live_discharge)), care)}
       </table><div id="agency-extra"><small role="status">Loading metrics…</small></div>
-      <h3>Timeline</h3><p class="note">Dates are the first/last CMS release seen, not event dates, unless labelled as an event date. Missing from the latest file does not establish closure.</p>${agencyTimeline(n, es)}
-      <button data-case-toggle="${esc(n.id)}">Add to case</button> <button data-export="${esc(n.id)}">Export node (Markdown)</button>
-      <h3>Links (${es.length})</h3><button data-expand="${esc(n.id)}">Show all people on this agency</button>${linkList}
+      <h3>Links (${es.length}) · ${selected || "latest role on each link"}</h3>
+      <button data-expand="${esc(n.id)}">Show all people on this agency</button>${linkList}
+      ${selected ? "" : '<details><summary>Timeline</summary><p class="note">Dates show when a listing was observed unless labelled as an event.</p>' + agencyTimeline(n,es) + '</details>'}
       <h3>Sources</h3>${sourceLink(enrollment, "Latest enrollment rows")} ${sourceLink(care, "Care Compare")} ${sourceLink(payments, "2024 payments")} ${n.status === "revoked" ? sourceLink(revocationUrl(INDEX.files, INDEX.ext, n.id), "CMS revocation row") : ""}`;
     fillAgencyExtra(n, panelVersion); window.caseRefresh?.();
   } else {
@@ -789,74 +801,37 @@ function drawInfo(n) {
       ${n.merged?.length ? `<p><b>Merged spellings</b> <small>(treated as this building; each link below shows the spelling CMS used)</small>:<br>` +
         n.merged.map(m => `${esc(m.spelling)}<br><small class="src">${esc(m.rule)}; Census geocoder: ${esc(m.census === "not found" ? "neither spelling found (unverified)" : m.census)}</small>`).join("<br>") + "</p>" : ""}
       ${n.virtual ? `<br><small>Suite numbers written as "Office n" are merged into one executive-suite node.</small>` : ""}
-      ${other.length ? `<br>Also in networks: ${other.map(g => `<a class="jump" tabindex="0" role="link" data-group="${esc(g)}">#${esc(g)}</a>`).join(" ")}` : ""}
+      ${other.length ? `<br>Also in networks: ${other.map(g => `<a data-cms="${esc(publicId(n.id))}" data-group="${esc(g)}" href="${esc(hrefQuery("#" + g + "/" + encodeURIComponent(publicId(n.id)),{date:graphDate()}))}">#${esc(g)}</a>`).join(" ")}` : ""}
+      <p><a href="${esc(partyHash(publicId(n.id),graphDate()))}">All agencies listed with this party</a></p>
       <p><button data-export="${esc(n.id)}">Export node (Markdown)</button></p>
       <p><b>Linked (${es.length} here, ${esc(n.n_enrollments)} enrollments total)</b></p>${linkList}`;
   }
 }
-// Markdown for one node and every link it has in the loaded network (shown or hidden by filters), built synchronously
-// from what the panel already holds (records are loaded before drawInfo runs), so it cannot land in another node's panel.
-function exportNode(n) {
-  const es = (G.adj ||= (() => { const a = {}; G.edges.forEach(e => { (a[e.from] ||= []).push(e); (a[e.to] ||= []).push(e); }); return a; })())[n.id] || [];
-  const pct = v => v == null ? "—" : v + "%", files = INDEX.files, fact = (label, value, url) => value == null || value === "" ? null : {label, value, url};
-  let facts, notes = [], timeline = [];
-  if (isEnr(n)) {
-    const ef = latestFile(files, n.ef), enrollment = ef == null ? null : enrollmentUrl(files, ef, n.id), care = careCompareUrl(n), payments = paymentsUrl(files, INDEX.ext, n);
-    const rev = revocationUrl(files, INDEX.ext, n.id), rel = n.ef?.length ? [...n.ef].sort((a, b) => String(files[a]?.rel).localeCompare(String(files[b]?.rel))) : [];
-    facts = [fact("Status", n.status === "revoked" ? `revoked ${n.rev_date}; ${n.rev_reason} (CMS reason text, as published in the CMS Revocation Extract 2026-10-21)`
-        : n.status === "active" ? "listed in latest enrollment file; no revocation row found" : n.status + ". This does not establish that the agency closed.", n.status === "revoked" ? rev : enrollment),
-      n.dba ? fact("dba", nice(n.dba), enrollment) : null,
-      fact("Re-enrollment bar", n.rev_bar || (n.status === "revoked" ? "Not supplied in the published field used here; check the CMS row" : ""), rev),
-      fact("Enrollment / CCN", n.id + " / " + (n.ccn || "—"), enrollment),
-      fact("In enrollment file (first / last release seen)", rel.length ? files[rel[0]]?.rel + " .. " + files[rel.at(-1)]?.rel : n.first_seen ? n.first_seen + " .. " + n.last_seen : null, enrollment),
-      fact("Address", nice([n.address, n.city].filter(Boolean).join(", ")) + (n.state ? ", " + n.state : ""), enrollment),
-      fact("Phone", n.phone, care), fact("Certified", n.certified, care),
-      fact("2024 Medicare paid", fmt$(n.paid), payments), fact("2024 patients", n.benes_2024, payments),
-      n.paid_prev == null ? null : fact("Medicare paid in " + n.paid_year, fmt$(n.paid_prev) + (n.benes_prev ? " (" + n.benes_prev + " patients)" : ""), apiUrl(files[n.pf], {PRVDR_ID: n.ccn, SMRY_CTGRY: "PROVIDER"})),
-      fact("Hospice Care Index", n.hci_score == null ? null : n.hci_score + " / 10", care),
-      fact("Early / late live disch.", n.pct_early_live_discharge == null ? null : pct(n.pct_early_live_discharge) + " / " + pct(n.pct_late_live_discharge), care)].filter(Boolean);
-    const rec = METRICS_DATA?.[n.ccn], meta = tableMeta?.metrics || {};   // only if the panel has already loaded them
-    if (rec) {
-      for (const [k, [v, p]] of Object.entries(rec.m || {})) facts.push({label: meta[k]?.label || k, value: `${metricValue(meta[k], v)} (${ordinal(p)} percentile nationally)`});
-      if (n.kind === "hospice") notes.push("Indicators: " + ((rec.ind || []).map(indLabel).join("; ") || "none apply") + ". " + IND_SENTENCE);
-    }
-    notes.push("Dates in the timeline are the first/last CMS release seen, not event dates, unless labelled as an event date. Missing from the latest file does not establish closure.");
-    timeline = timelineEvents(n, es, G.byId).map(({date, label, url}) => ({date, label, url}));
-  } else {
-    if (!PRIVATE_VIEW && (n.kind === "person" || /^Entity /.test(n.name || ""))) notes.push("Pseudonymized: the same code stands for the same CMS ID across the whole site.");
-    if (n.weak) notes.push(`Weak node (${n.weak_reason}); shown but not used to join networks.`);
-    if (n.multitenant) notes.push("Building checked: " + (n.multitenant.source || ""));
-    if (n.virtual) notes.push('Suite numbers written as "Office n" are merged into one executive-suite node.');
-    if (n.merged?.length) notes.push("Merged spellings (treated as this building; each link shows the spelling CMS used): " +
-      n.merged.map(m => `${m.spelling} (${m.rule}; Census geocoder: ${m.census === "not found" ? "neither spelling found (unverified)" : m.census})`).join("; "));
-    if ((n.other_networks || []).length) notes.push("Also in networks: " + n.other_networks.map(g => "#" + g).join(", "));
-    facts = [fact("Linked", `${es.length} here, ${n.n_enrollments} enrollments total`)].filter(Boolean);
-  }
-  const connections = es.map(e => {
-    const o = G.byId[e.from === n.id ? e.to : e.from], indexes = [...new Set((e.recs || []).flatMap(r => r.f || []))].filter(i => files[i])
-      .sort((a, b) => String(files[a].rel).localeCompare(String(files[b].rel)));
-    return {name: nice(o.dba || o.name || o.id), agency: isEnr(o), status: isEnr(o) ? (o.status === "revoked" ? "revoked " + o.rev_date : o.status === "active" ? "active" : "past") : "",
-      role: roleText(e), pct: e.cat === "owner" && e.pct && +e.pct ? e.pct : "", first: e.first, last: e.last, src: e.src,
-      rows: indexes.map(i => ({label: files[i].rel || "release", url: recordUrl(files, i, e)})).filter(r => r.url)};
+// Agency exports use the case evidence reader. Non-agency map nodes only export this network.
+function exportNode(n,button) {
+  const date = graphDate();
+  if (isEnr(n)) return exportAgency(n,date,button);
+  const links = G.edges.filter(e => e.from === n.id).map(e => projectEdge(e,INDEX.files,date)).filter(Boolean);
+  const connections = links.map(e => {
+    const a = G.byId[e.to];
+    return {name:titleOf(a),agency:true,role:roles(e),first:e.first,last:e.last,
+      rows:e.recs.map(r => ({label:citation(sourceData(a,{...e,party:n},r,latestFile(INDEX.files,r.f)))}))};
   });
-  const name = nice(n.name || n.id), kind = isEnr(n) ? (n.kind === "hha" ? "home health agency" : "hospice") : n.kind === "org" ? "company" : n.kind;
-  const text = nodeMarkdown({name, kind, date: new Date().toISOString().slice(0, 10), dataDate: LATEST, notes, facts, timeline, connections});
-  downloadFile(text, "text/markdown;charset=utf-8", "caregraph-" + (isEnr(n) ? n.id : name).replace(/[^\w.-]+/g, "_").slice(0, 60) + ".md");
+  const text = nodeMarkdown({name:titleOf(n),kind:n.kind,date:retrieved(),dataDate:date || LATEST,
+    notes:[n.weak_reason,caseDisclaimer()].filter(Boolean),connections});
+  downloadFile(text,"text/markdown;charset=utf-8","caregraph-party.md");
 }
 $("info").onclick = ev => {
   const exp = ev.target.closest("[data-export]");
   if (exp) {
     const n = G?.byId[exp.dataset.export];
-    try { if (n) exportNode(n); } catch { exp.textContent = "Could not export · Retry"; }
+    try { if (n) exportNode(n,exp); } catch { exp.textContent = "Could not export · Retry"; }
     return;
   }
   const expand = ev.target.closest("[data-expand]");
   if (expand) { expandedAgencies.add(expand.dataset.expand); filterGraph(); expand.textContent = "All people on this agency shown"; return; }
-  const step = ev.target.closest("[data-step]");
-  if (step) { openPathStep(+step.dataset.step); return; }
-  const entry = ev.target.closest("[data-node], [data-group]");
-  if (!entry) return;
-  if (entry.dataset.group != null) { openCms(+entry.dataset.group, entry.dataset.cms, true).catch(() => {}); return; }
+  const entry = ev.target.closest("[data-node]");
+  if (!entry || !network) return;
   const n = network.nodeById.get(entry.dataset.node);
   if (n) openNode(n.id);
 };
@@ -868,44 +843,113 @@ function openNode(id) {
   if (n.hidden) { revealed.add(n.id); filterGraph(); }
   select(n); network.focus(n.id, 1.2, false);
 }
-let routeVersion = 0, landingNetwork = null;
+let routeVersion = 0, landingNetwork = null, dateGeneration = 0;
+function networkDirectory() {
+  if (!G) return;
+  const date = graphDate();
+  const rows = G.nodes.filter(isEnr).map(n =>
+    `<li><a href="${esc(agencyHash(n,date))}">${esc(titleOf(identityAt(n,INDEX.files,date) || n))}</a> · ${esc(n.id)}
+    ${date ? "<br>" + esc(releaseStatus(n,date)) : ""}</li>`);
+  INFO.innerHTML = `<h2>Agency list · ${rows.length}</h2><p>Open any record to browse every link and source row.</p><ol>${rows.join("")}</ol>`;
+}
+function setGraphDate(date) {
+  $("alltime").checked = !date;
+  $("rel").disabled = !date;
+  $("rel").value = String(date ? INDEX.releases.indexOf(date) : INDEX.releases.length - 1);
+  $("relname").textContent = date || "All dates";
+  $("rel").setAttribute("aria-valuetext",date || "All dates");
+  $("pathwhen").value = date || "together";
+  if (date) $("relname").textContent += " · Node colors show latest status";
+  const absent = date && [...new Set(INDEX.files.filter(f => /Owners|Enrollments/.test(f.ds))
+    .map(f => f.ds)).values()].find(ds => !INDEX.files.some(f => f.ds === ds && f.rel === date));
+  if (absent) {
+    const near = nearestFile(absent,date);
+    $("relname").innerHTML += ` · No ${absent.includes("Owners") ? "owner" : "enrollment"} file for this date <button data-nearest="${near.rel}">${near.rel}</button>`;
+  }
+}
+async function changeGraphDate(date) {
+  const d = G, version = ++dateGeneration;
+  if (!d) return;
+  const node = network?.nodes.find(n => n.highlighted), edge = network?.edges.find(e => e.highlighted);
+  const old = tableParams().get("date") || "";
+  setGraphDate(date);
+  if (!network) { setHash(current,null,false); networkDirectory(); return; }
+  try {
+    if (date && !d.recordsLoaded) { netMsg("Loading dated records…"); await loadRecords(current); }
+    if (G !== d || version !== dateGeneration || network.source !== d) return;
+    netMsg(""); bindGraphRecords(d); filterGraph();
+    if (edge && !activeAt(edge)) {
+      select(); INFO.innerHTML = `<p>This link has no listing on ${esc(date)}.</p><a href="${esc(agencyHash(d.byId[edge.to],date))}">Check release coverage</a>`;
+    } else select(node,edge);
+  } catch {
+    if (G !== d || version !== dateGeneration) return;
+    setGraphDate(old);
+    netMsg('Could not load dated records. <button id="date-retry">Retry</button>');
+    $("date-retry").onclick = () => changeGraphDate(date);
+  }
+}
 async function route() {
   const version = ++routeVersion;
+  dateGeneration++;
+  clearTimeout(tableTimer); clearTimeout(listTimer);
   landingNetwork = null;
-  if (await tableRoute()) return;
-  if (version !== routeVersion) return;
+  if (await tableRoute() || version !== routeVersion) return;
+  if (await workspaceRoute(version) || version !== routeVersion) return;
   document.body.dataset.section = "networks";
+  $("tableview").replaceChildren();
   document.querySelectorAll("#topnav a").forEach(a => a.setAttribute("aria-current", a.hash === "#/networks" ? "page" : "false"));
   setView("map");
-  try { await loadIndex(); } catch { netMsg('Could not load networks. <button onclick="route()">Retry</button>'); return; }
+  // A stale or failed link must never leave the previous map and panel on screen.
+  current = null; G = null; network?.stopLayout(); network?.setGraph([], []);
+  if (network) network.source = null;
+  netMsg(""); showList(); $("network-list").disabled = true; $("example-tag").textContent = "";
+  try { await loadIndex(); } catch { netMsg('Could not load networks. <button id="index-retry">Retry</button>'); $("index-retry").onclick = route; return; }
   if (version !== routeVersion) return;
-  const {id, node} = parseHash();
-  if (!location.hash || location.hash === "#/networks") {
-    current = null; G = null; network?.stopLayout(); network?.setGraph([], []);
-    showList(); renderList(); setView("list");
-    (window.requestIdleCallback || (fn => setTimeout(fn, 100)))(searchNow);
-    const id = phone.matches ? null : defaultNetwork(INDEX.groups);
-    if (id != null) {
-      landingNetwork = id;
-      try { await show(id, false, version); } catch { return; }
-      if (version !== routeVersion || current !== id) return;
-      $("list").querySelector(".grp.sel")?.scrollIntoView({block: "nearest", container: "nearest"});
+  const {id,node,date,party} = parseHash();
+  if (date && !INDEX.releases.includes(date)) { netMsg("The saved release is missing from this build."); return; }
+  setGraphDate(date);
+  if (location.hash === "#/networks") {
+    renderList(); setView("list");
+    const example = phone.matches ? null : defaultNetwork(INDEX.groups);
+    if (example != null) {
+      landingNetwork = example;
+      try { await show(example,version); } catch { return; }
+      if (version !== routeVersion || current !== example) return;
+      $("list").querySelector(".grp.sel")?.scrollIntoView({block:"nearest",container:"nearest"});
     }
     return;
   }
-  if (!String(id).startsWith("solo-") && !INDEX.groups.some(g => g.id === id)) return;
-  if (id !== current || G !== cache[id]) { try { await show(id); } catch { return; } }
-  if (version !== routeVersion || current !== id) return;
-  if (node) openNode(node); else select();
-  (window.requestIdleCallback || (fn => setTimeout(fn, 100)))(searchNow);
-}
-async function openCms(g, cms, push = false) {
-  await show(g, push);
-  const n = cms && current === g && network.nodes.find(x => x.id === cms);
-  if (n) {
-    if (n.hidden) { revealed.add(n.id); filterGraph(); }
-    select(n); network.focus(n.id);
+  // Network numbers are ranks. Carry a stable enrollment or party across a rebuild.
+  const enrollment = node && /^O\d{14}$/i.test(node) ? node : String(id).startsWith("solo-") ? String(id).slice(5) : "";
+  const recordURL = enrollment ? agencyHash({id:enrollment},date,party) : node ? partyHash(publicId(node),date) : "#/agencies";
+  const missing = () => netMsg(`Saved network or endpoint changed. <a href="${esc(recordURL)}">Look up the original record</a>`);
+  let group = id;
+  if (enrollment) {
+    try {
+      const row = await lookupAgency(enrollment);
+      if (version !== routeVersion) return;
+      group = groupFor(row);
+    } catch { if (version === routeVersion) missing(); return; }
+  } else if (!INDEX.groups.some(g => g.id === id)) { missing(); return; }
+  try { await show(group,version); } catch { return; }
+  if (version !== routeVersion || current !== group) return;
+  if (!network) {
+    if (node) INFO.innerHTML = `<p>Map unavailable. <a href="${esc(recordURL)}">Open selected evidence</a></p>` + $("infobody").innerHTML;
+    return;
   }
+  if (party) {
+    const edge = network.edges.find(e => e.to === node && publicId(e.from) === party);
+    if (!edge || !activeAt(edge)) {
+      netMsg(`The saved link is unavailable in this release. <a href="${esc(recordURL)}">Check release coverage</a>`);
+      return;
+    }
+    revealed.add(edge.from); revealed.add(edge.to); filterGraph(); select(null,edge); network.fit([edge.from,edge.to],true);
+  } else if (node) {
+    const target = network.nodeById.get(node) || network.nodes.find(n=>publicId(n.id) === publicId(node));
+    if (!target) { missing(); return; }
+    openNode(target.id);
+  } else select();
+  if (group !== id) netMsg("Network assignment changed. Showing the saved enrollment in its current group.");
 }
 
 function drag(handle, apply) {
@@ -913,25 +957,27 @@ function drag(handle, apply) {
     ev.preventDefault(); handle.setPointerCapture(ev.pointerId);
     handle.onpointermove = m => apply(m);
     handle.onpointerup = () => { handle.onpointermove = null; network?.refresh();
-      localStorage.setItem("layout", JSON.stringify({w: $("side").style.width})); };
+      storePreference("layout", JSON.stringify({w: $("side").style.width})); };
   };
 }
 drag($("vsplit"), m => $("side").style.width = Math.max(240, m.clientX) + "px");
-try { const l = JSON.parse(localStorage.getItem("layout") || "{}"); if (l.w) $("side").style.width = l.w; } catch {}
+try { const l = JSON.parse(getPreference("layout") || "{}"); if (l.w) $("side").style.width = l.w; } catch {}
 
 (async () => {
   for (const el of document.querySelectorAll(".lg")) {
+    el.tabIndex = 0;
+    el.setAttribute("role","button"); el.setAttribute("aria-pressed","false");
     el.onmouseenter = () => { legendHover = el.dataset.f; applyDim(); };
     el.onmouseleave = () => { legendHover = null; applyDim(); };
     el.onclick = () => { legendPin = legendPin === el.dataset.f ? null : el.dataset.f; applyDim(); };
   }
-  $("back").onclick = () => select();
+  $("back").onclick = () => { if (network && G) select(); else showList(); };
+  $("network-list").onclick = networkDirectory;
   for (const [id, key] of [["legendwrap", "legend"], ["advanced", "advanced"], ["connection", "connection"]]) {
-    const el = $(id); el.open = localStorage.getItem(key) === "1";
-    el.addEventListener("toggle", () => localStorage.setItem(key, el.open ? "1" : "0"));
+    const el = $(id); el.open = getPreference(key) === "1";
+    el.addEventListener("toggle", () => storePreference(key, el.open ? "1" : "0"));
   }
   $("tableback").onclick = () => { if (tableBack) location.hash = tableBack; };
-  for (const el of document.querySelectorAll(".lg")) el.tabIndex = 0;
   $("tab-list").onclick = () => { setView("list"); };
   $("tab-map").onclick = () => setView("map");
   $("zoomin").onclick = () => network?.zoomBy(1.5);
@@ -940,25 +986,29 @@ try { const l = JSON.parse(localStorage.getItem("layout") || "{}"); if (l.w) $("
   $("findprev").onclick = () => stepFind(-1);
   [$("state"), $("sort"), $("onlyrev")].forEach(e => e.onchange = renderList);
   $("q").onfocus = searchNow;
-  $("q").oninput = () => { searchNow(); renderListSoon(); };
+  $("q").oninput = () => { listLimit = LIMIT; searchNow(); renderListSoon(); };
   $("list").onclick = ev => { const d = ev.target.closest(".grp"); if (!d) return;
-    document.querySelectorAll(".grp.sel").forEach(e => e.classList.remove("sel")); d.classList.add("sel"); setView("map"); show(+d.dataset.id, true).catch(() => {}); };
+    document.querySelectorAll(".grp.sel").forEach(e => e.classList.remove("sel")); d.classList.add("sel");
+    const hash = hrefQuery("#" + d.dataset.id,{date:graphDate()});
+    if (location.hash === hash) route(); else location.hash = hash; };
   $("dangling").onchange = redrawSoon;
   $("officers").onchange = redrawSoon;
-  setLayout(localStorage.getItem("animate") === "1");
+  setLayout(getPreference("animate") === "1");
   $("animate").onclick = () => setLayout(!animate);
   $("spacing").oninput = setSpacing;
   $("fit").onclick = () => network?.fit(null, true);
   document.addEventListener("keydown", ev => {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return;
     if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches?.(".grp, .jump, .lg")) { ev.preventDefault(); ev.target.click(); return; }
-    if (!network || document.body.dataset.section !== "networks") return;
+    if (!network || !G || document.body.dataset.section !== "networks" || $("casetray")?.open || $("copy-dialog")?.open) return;
     if (ev.key === "Escape") { select(); return; }
     if (/^(INPUT|SELECT|TEXTAREA)$/.test(ev.target.tagName) || ev.target.isContentEditable) return;
     if (ev.key.toLowerCase() === "f") { ev.preventDefault(); network.fit(null, true); }
   });
   addEventListener("hashchange", route);
-  $("alltime").onchange = () => { $("rel").disabled = $("alltime").checked; redrawSoon(); };
-  $("rel").oninput = () => { $("relname").textContent = INDEX.releases[$("rel").value]; redrawSoon(); };
+  $("alltime").onchange = () => changeGraphDate($("alltime").checked ? "" : INDEX.releases[$("rel").value]);
+  $("rel").oninput = () => changeGraphDate(INDEX.releases[$("rel").value]);
+  $("relname").onclick = ev => { if (ev.target.dataset.nearest) changeGraphDate(ev.target.dataset.nearest); };
   await route();
 })();
 </script>

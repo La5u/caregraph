@@ -46,8 +46,8 @@ INDICATORS = {
     "low_nursing": ("Few nursing minutes", "Nursing minutes per day of care at or below the national 5th percentile.", "nurse_min_per_day", -1),
     "low_aide": ("Few aide visits", "Aide visits per day of care at or below the national 5th percentile.", "aide_visits_per_day", -1),
     "low_near_death": ("Few visits near death", "Care Compare visits near death (share of decedents) at or below the national 5th percentile.", "visits_near_death_pct", -1),
-    "new_biller": ("Recently began billing", "No Medicare hospice claims two years before the latest claims year.", None, 0),
-    "owner_added": ("Owner or controller added", "A new owner or person with operational control was listed in the last four quarterly files.", None, 0),
+    "new_biller": ("Present in 2024 billing file, absent in 2022", "This hospice CCN appears in the 2024 provider file and is absent from 2022. Earlier billing is possible.", None, 0),
+    "owner_added": ("Owner or controller added", "Compared with 2025-10-01, this enrollment listed an additional owner or controller on 2026-09-29. Both files must have qualifying roles.", None, 0),
     "busy_building": ("Five or more agencies in the building", "Five or more hospices and home health agencies are listed in this building. It may be an ordinary office building.", None, 0),
 }
 
@@ -82,23 +82,24 @@ H, Hy = pac_rows("hospice_pac_2024", "hist_hospice_pac")
 A, Ay = pac_rows("hha_pac_2024", "hist_hha_pac")
 cc = {r["ccn"]: r for r in rows("SELECT * FROM hospice_scores")}
 metrics = {}
-for c in set(H) | set(cc):
+for c in sorted(set(H) | set(cc) | set(Hy)):
     r = H.get(c, {})
     days, benes, paid = num(r.get("TOT_SRVC_DAYS")), num(r.get("BENE_DSTNCT_CNT")), num(r.get("TOT_MDCR_PYMT_AMT"))
     s = cc.get(c, {})
-    metrics[c] = ("hospice", {"days_per_patient": div(days, benes), "paid_per_patient": div(paid, benes),
+    metrics["hospice", c] = ("hospice", {"days_per_patient": div(days, benes), "paid_per_patient": div(paid, benes),
                               "nurse_min_per_day": div(num(r.get("TOT_NRSNG_MNTS")), days), "aide_visits_per_day": div(num(r.get("AIDE_VISITS_CNT")), days),
                               "avg_daily_patients": div(days, 366), "routine_days_pct": num(r.get("HOSPC_RHC_DAYS_PCT")),
                               "spend_per_patient_cc": s.get("spend_per_bene"), "visits_near_death_pct": s.get("pct_visits_near_death"),
                               "live_early_pct": s.get("pct_early_live_discharge"), "live_late_pct": s.get("pct_late_live_discharge"),
                               "nursing_gaps_pct": s.get("pct_nursing_gaps")})
-for c, r in A.items():
-    eps, benes, paid = num(r["TOT_EPSD_STAY_CNT"]), num(r["BENE_DSTNCT_CNT"]), num(r["TOT_MDCR_PYMT_AMT"])
-    nv = num(r["NRSNG_VISITS_CNT"])
-    visits = None if nv is None else nv + (num(r["AIDE_VISITS_CNT"]) or 0) + (num(r["MSW_VISITS_CNT"]) or 0)
-    metrics[c] = ("hha", {"paid_per_patient": div(paid, benes), "episodes_per_patient": div(eps, benes),
-                          "lupa_share_pct": div(num(r["TOT_HH_LUPA_EPSDS_CNT"]), eps, 100), "visits_per_episode": div(visits, eps),
-                          "nurse_min_per_episode": div(num(r["TOT_NRSNG_MNTS"]), eps), "outlier_share_pct": div(num(r["TOT_OUTLIER_PYMT_AMT"]), paid, 100)})
+for c in sorted(set(A) | set(Ay)):
+    r = A.get(c, {})
+    eps, benes, paid = (num(r.get(k)) for k in ("TOT_EPSD_STAY_CNT", "BENE_DSTNCT_CNT", "TOT_MDCR_PYMT_AMT"))
+    counts = [num(r.get(k)) for k in ("NRSNG_VISITS_CNT", "AIDE_VISITS_CNT", "MSW_VISITS_CNT")]
+    visits = sum(counts) if None not in counts else None
+    metrics["hha", c] = ("hha", {"paid_per_patient": div(paid, benes), "episodes_per_patient": div(eps, benes),
+                          "lupa_share_pct": div(num(r.get("TOT_HH_LUPA_EPSDS_CNT")), eps, 100), "visits_per_episode": div(visits, eps),
+                          "nurse_min_per_episode": div(num(r.get("TOT_NRSNG_MNTS")), eps), "outlier_share_pct": div(num(r.get("TOT_OUTLIER_PYMT_AMT")), paid, 100)})
 
 dist = {}
 for kind, m in metrics.values():
@@ -121,25 +122,33 @@ def cut(kind, k, tail):
 
 cuts = {i: cut("hospice", x[2], x[3]) for i, x in INDICATORS.items() if x[2]}
 
-owner_added = {r[0] for r in db.execute(f"""
-  WITH o AS (SELECT "ENROLLMENT ID" eid, "ASSOCIATE ID - OWNER" oid, snapshot s, "ROLE CODE - OWNER" r FROM hist_hospice_owners WHERE "ROLE CODE - OWNER" IN ('34','35','38','43')),
-       a AS (SELECT DISTINCT eid, oid FROM o WHERE s LIKE '%{YEAR_AGO}%'),
-       b AS (SELECT DISTINCT eid, oid FROM o WHERE s LIKE '%{LATEST}%')
-  SELECT DISTINCT b.eid FROM b WHERE b.eid IN (SELECT eid FROM a)
-    AND NOT EXISTS (SELECT 1 FROM a WHERE a.eid = b.eid AND a.oid = b.oid)""").fetchall()}
+# Provider-year measures follow a typed CCN. Filing checks belong to exactly one enrollment.
+owners = {}
+for eid, oid, recent in db.execute(f"""
+    SELECT DISTINCT "ENROLLMENT ID", "ASSOCIATE ID - OWNER", snapshot LIKE '%{LATEST}%'
+    FROM hist_hospice_owners
+    WHERE "ROLE CODE - OWNER" IN ('34','35','38','43') AND "ASSOCIATE ID - OWNER" IS NOT NULL
+      AND (snapshot LIKE '%{YEAR_AGO}%' OR snapshot LIKE '%{LATEST}%')""").fetchall():
+    if oid.lstrip("0"):
+        owners.setdefault(eid, [set(), set()])[int(recent)].add(oid.lstrip("0"))
 snap = rows(f"""SELECT 'hospice' kind, "ENROLLMENT ID" eid, "CCN" ccn, raw_building_key_of("ADDRESS LINE 1", "ADDRESS LINE 2", left("ZIP CODE", 5)) k
-  FROM hist_hospice_enrollments WHERE snapshot LIKE '%{LATEST}%' AND "CCN" <> ''
+  FROM hist_hospice_enrollments WHERE snapshot LIKE '%{LATEST}%'
   UNION ALL SELECT 'hha', "ENROLLMENT ID", "CCN", raw_building_key_of("ADDRESS LINE 1", "ADDRESS LINE 2", left("ZIP CODE", 5))
-  FROM hist_hha_enrollments WHERE snapshot LIKE '%{LATEST}%' AND "CCN" <> ''""")
+  FROM hist_hha_enrollments WHERE snapshot LIKE '%{LATEST}%'""")
 assert snap, "latest snapshot not found"
-bldg, of = {}, {}
+bldg, sites = {}, {}
 for r in snap:
-    of.setdefault(r["ccn"], []).append(r)
     if r["k"]:
-        bldg.setdefault(r["k"], set()).add(r["ccn"])
+        bldg.setdefault(r["k"], set()).add((r["kind"], r["eid"]))
+        sites.setdefault(r["eid"], set()).add(r["k"])
+filings = {}
+for eid in sorted(set(owners) | set(sites)):
+    old, new = owners.get(eid, (set(), set()))
+    n = max((len(bldg[k]) for k in sites.get(eid, ())), default=None)
+    filings[eid] = {"owner_added": bool(new - old) if new and old else None, "bldg_n": n}
 
 out = {}
-for c, (kind, m) in metrics.items():
+for (_, c), (kind, m) in metrics.items():
     rec = {"k": kind, "m": {k: [round(v, 2), pctile(kind, k, v)] for k, v in m.items() if v is not None}, "na": [k for k, v in m.items() if v is None]}
     ys = (Hy if kind == "hospice" else Ay).get(c, {})
     rec["y"] = {str(y): v for y, v in sorted(ys.items())}
@@ -153,27 +162,19 @@ for c, (kind, m) in metrics.items():
                 na.append(i)
             elif (v >= cuts[i]) if tail > 0 else (v <= cuts[i]):
                 flags.append(i)
-        if c in H and 2022 not in ys:
+        if c not in H:
+            na.append("new_biller")
+        elif 2022 not in ys:
             flags.append("new_biller")
-        snaps = of.get(c, [])
-        if not snaps:
-            na += ["owner_added", "busy_building"]
-        else:
-            if any(s["eid"] in owner_added for s in snaps):
-                flags.append("owner_added")
-            n = max((len(bldg.get(s["k"], ())) for s in snaps), default=0)
-            if n >= 5:
-                flags.append("busy_building")
-                rec["bldg_n"] = n
         rec["ind"], rec["ind_na"] = flags, na
-    out[c] = rec
+    out[kind + "/" + c] = rec
 
 path = root / "data" / "derived" / "indicators.json"
 path.write_text(json.dumps({"metrics": METRICS, "indicators": {i: {"label": x[0], "means": x[1]} for i, x in INDICATORS.items()},
-                            "cuts": {i: round(v, 3) for i, v in cuts.items()}, "agencies": out}, separators=(",", ":")))
+                            "cuts": {i: round(v, 3) for i, v in cuts.items()}, "agencies": out, "filings": filings}, separators=(",", ":")))
 from collections import Counter
 n = sum(1 for r in out.values() if r["k"] == "hospice")
-print(path, path.stat().st_size, "hospices", n, "of which with any indicator", sum(1 for r in out.values() if r.get("ind")))
+print(path, path.stat().st_size, "hospices", n, "with a provider-level indicator", sum(1 for r in out.values() if r.get("ind")))
 print(Counter(i for r in out.values() for i in r.get("ind", [])))
 print(Counter(len(r["ind"]) for r in out.values() if r["k"] == "hospice"))
 print("cuts", cuts)
